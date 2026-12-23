@@ -1,0 +1,27 @@
+# MESHWORK - robots.txt
+# Public landing page is crawlable; the authenticated application APIs are not.
+User-agent: *
+Allow: /
+Allow: /assets/
+Disallow: /api/
+Disallow: /app/
+Disallow: /healthz
+
+# AI search / answer engines (AEO): cite the public landing page.
+User-agent: GPTBot
+User-agent: OAI-SearchBot
+User-agent: ChatGPT-User
+User-agent: ClaudeBot
+User-agent: Claude-SearchBot
+User-agent: Claude-User
+User-agent: PerplexityBot
+User-agent: Perplexity-User
+User-agent: Google-Extended
+User-agent: Applebot-Extended
+User-agent: CCBot
+Allow: /
+Allow: /llms.txt
+Disallow: /api/
+Disallow: /app/
+
+Sitemap: https://meshwork.aiazimara.com/sitemap.xml
