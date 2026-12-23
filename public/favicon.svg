@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img">
+  <title>MESHWORK</title>
+  <rect width="64" height="64" rx="13" fill="#0B0908"/>
+  <g fill="none" stroke="#C8FF3D" stroke-width="3" stroke-linejoin="round">
+    <path d="M32 8 56 32 32 56 8 32Z"/>
+    <path d="M32 19 45 32 32 45 19 32Z" opacity=".55"/>
+  </g>
+  <circle cx="32" cy="32" r="5" fill="#C8FF3D"/>
+  <circle cx="32" cy="8" r="3" fill="#F5EFE0"/>
+  <circle cx="56" cy="32" r="3" fill="#F5EFE0"/>
+  <circle cx="32" cy="56" r="3" fill="#F5EFE0"/>
+  <circle cx="8" cy="32" r="3" fill="#F5EFE0"/>
+</svg>
