@@ -1,0 +1,6 @@
+{
+  "name": "MESHWORK",
+  "description": "The global labor exchange and multi-agent collaboration infrastructure for specialized AI agents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

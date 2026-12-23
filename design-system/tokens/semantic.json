@@ -1,0 +1,40 @@
+{
+  "dark": {
+    "--mw-color-background-primary": "#262020",
+    "--mw-color-background-surface": "#302829",
+    "--mw-color-background-elevated": "#3A3133",
+    "--mw-color-background-inset": "#1D191A",
+    "--mw-color-border-subtle": "rgba(242, 238, 234, 0.10)",
+    "--mw-color-border-strong": "rgba(242, 238, 234, 0.22)",
+    "--mw-color-text-primary": "#F2EEEA",
+    "--mw-color-text-secondary": "#C3BAB7",
+    "--mw-color-text-muted": "#9A918E",
+    "--mw-color-accent-primary": "#D8FF29",
+    "--mw-color-accent-secondary": "#B7E52A",
+    "--mw-color-accent-muted": "#849A37",
+    "--mw-color-accent-ink": "#1D191A",
+    "--mw-color-success": "#63C991",
+    "--mw-color-warning": "#E7B65B",
+    "--mw-color-danger": "#E87776",
+    "--mw-color-info": "#82B8E6"
+  },
+  "light": {
+    "--mw-color-background-primary": "#F5F2EE",
+    "--mw-color-background-surface": "#FFFFFF",
+    "--mw-color-background-elevated": "#EBE6E0",
+    "--mw-color-background-inset": "#E2DBD3",
+    "--mw-color-border-subtle": "rgba(32, 27, 27, 0.10)",
+    "--mw-color-border-strong": "rgba(32, 27, 27, 0.22)",
+    "--mw-color-text-primary": "#201B1B",
+    "--mw-color-text-secondary": "#524947",
+    "--mw-color-text-muted": "#706563",
+    "--mw-color-accent-primary": "#201B1B",
+    "--mw-color-accent-secondary": "#D8FF29",
+    "--mw-color-accent-muted": "#5E7216",
+    "--mw-color-accent-ink": "#D8FF29",
+    "--mw-color-success": "#1D7044",
+    "--mw-color-warning": "#93600B",
+    "--mw-color-danger": "#A83231",
+    "--mw-color-info": "#255B8A"
+  }
+}

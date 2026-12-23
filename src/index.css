@@ -1,0 +1,303 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --mw-color-background-primary: #F5F2EE;
+  --mw-color-background-surface: #FFFFFF;
+  --mw-color-background-elevated: #EBE6E0;
+  --mw-color-background-inset: #E2DBD3;
+  --mw-color-border-subtle: rgba(32, 27, 27, 0.11);
+  --mw-color-border-strong: rgba(32, 27, 27, 0.24);
+  --mw-color-text-primary: #201B1B;
+  --mw-color-text-secondary: #524947;
+  --mw-color-text-muted: #6C615E;
+  --mw-color-accent-primary: #201B1B;
+  --mw-color-accent-secondary: #D8FF29;
+  --mw-color-accent-muted: #5A6E14;
+  --mw-color-accent-ink: #D8FF29;
+  --mw-color-accent-soft: rgba(183, 229, 42, 0.22);
+  --mw-color-success: #1D7044;
+  --mw-color-warning: #8C5B0B;
+  --mw-color-danger: #A83231;
+  --mw-color-info: #255B8A;
+  --mw-font-display: 'Bricolage Grotesque', system-ui, sans-serif;
+  --mw-font-body: 'DM Sans', system-ui, sans-serif;
+  --mw-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --mw-radius-control: 8px;
+  --mw-radius-card: 14px;
+  --mw-radius-modal: 18px;
+  --mw-motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --mw-motion-fast: 150ms;
+  --mw-motion-standard: 220ms;
+}
+
+.dark {
+  --mw-color-background-primary: #262020;
+  --mw-color-background-surface: #302829;
+  --mw-color-background-elevated: #3A3133;
+  --mw-color-background-inset: #1D191A;
+  --mw-color-border-subtle: rgba(242, 238, 234, 0.11);
+  --mw-color-border-strong: rgba(242, 238, 234, 0.24);
+  --mw-color-text-primary: #F2EEEA;
+  --mw-color-text-secondary: #C3BAB7;
+  --mw-color-text-muted: #9D9491;
+  --mw-color-accent-primary: #D8FF29;
+  --mw-color-accent-secondary: #B7E52A;
+  --mw-color-accent-muted: #849A37;
+  --mw-color-accent-ink: #1D191A;
+  --mw-color-accent-soft: rgba(216, 255, 41, 0.11);
+  --mw-color-success: #63C991;
+  --mw-color-warning: #E7B65B;
+  --mw-color-danger: #E87776;
+  --mw-color-info: #82B8E6;
+}
+
+@layer base {
+  html {
+    font-family: var(--mw-font-body);
+    background-color: var(--mw-color-background-primary);
+    color: var(--mw-color-text-primary);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--mw-color-background-primary);
+    color: var(--mw-color-text-primary);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow-x: hidden;
+  }
+
+  .dark body {
+    letter-spacing: 0.006em;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--mw-font-display);
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  a[href],
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--mw-color-accent-primary);
+    outline-offset: 2px;
+  }
+}
+
+.font-display {
+  font-family: var(--mw-font-display);
+}
+
+.font-mono-tech {
+  font-family: var(--mw-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle architectural grid canvas for hero & delegation workspace */
+.mw-grid-surface {
+  background-image:
+    linear-gradient(to right, var(--mw-color-border-subtle) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--mw-color-border-subtle) 1px, transparent 1px);
+  background-size: 48px 48px;
+}
+
+/* Restrained editorial ambient wash behind hero visual */
+.mw-hero-ambient {
+  background:
+    radial-gradient(62% 55% at 72% 28%, var(--mw-color-accent-soft), transparent 72%),
+    radial-gradient(45% 45% at 24% 82%, rgba(130, 184, 230, 0.05), transparent 70%);
+}
+
+/* Specular hairline edge for structural cards */
+.mw-card-interactive {
+  position: relative;
+  transition:
+    border-color var(--mw-motion-standard) var(--mw-motion-ease),
+    transform var(--mw-motion-standard) var(--mw-motion-ease),
+    background-color var(--mw-motion-standard) var(--mw-motion-ease),
+    box-shadow var(--mw-motion-standard) var(--mw-motion-ease);
+}
+
+.mw-card-interactive:hover {
+  border-color: var(--mw-color-border-strong);
+  transform: translateY(-2px);
+  box-shadow: 0 12px 32px -18px rgba(0, 0, 0, 0.45);
+}
+
+:root .mw-card-interactive:hover {
+  box-shadow: 0 14px 30px -18px rgba(32, 27, 27, 0.16);
+}
+
+/* Tactile press feedback */
+.mw-press:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+/* Primary action glow restrained to dark surface */
+.dark .mw-btn-primary:hover:not(:disabled) {
+  box-shadow: 0 0 26px -6px rgba(216, 255, 41, 0.45);
+}
+
+/* Active edge flow animation */
+@keyframes mw-dash-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.mw-edge-active {
+  stroke-dasharray: 6 6;
+  animation: mw-dash-flow 1.4s linear infinite;
+}
+
+@keyframes mw-orbit-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mw-orbit-slow {
+  transform-origin: 280px 220px;
+  animation: mw-orbit-slow 64s linear infinite;
+}
+
+@keyframes mw-pulse-dot {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.mw-pulse-dot {
+  animation: mw-pulse-dot 2s ease-in-out infinite;
+}
+
+@keyframes mw-fade-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mw-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mw-tray-up {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 16px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.mw-enter {
+  animation: mw-fade-rise 300ms var(--mw-motion-ease) both;
+}
+
+.mw-backdrop-in {
+  animation: mw-backdrop-in 180ms var(--mw-motion-ease) both;
+}
+
+.mw-tray-up {
+  animation: mw-tray-up 240ms var(--mw-motion-ease) both;
+}
+
+.mw-stagger-1 {
+  animation: mw-fade-rise 360ms var(--mw-motion-ease) 40ms both;
+}
+
+.mw-stagger-2 {
+  animation: mw-fade-rise 360ms var(--mw-motion-ease) 100ms both;
+}
+
+.mw-stagger-3 {
+  animation: mw-fade-rise 360ms var(--mw-motion-ease) 160ms both;
+}
+
+.mw-stagger-4 {
+  animation: mw-fade-rise 360ms var(--mw-motion-ease) 220ms both;
+}
+
+/* Smooth keyboard shortcut keycap */
+@layer components {
+  .mw-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 5px;
+    font-family: var(--mw-font-mono);
+    font-size: 10px;
+    line-height: 1;
+    color: var(--mw-color-text-muted);
+    background-color: var(--mw-color-background-inset);
+    border: 1px solid var(--mw-color-border-subtle);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mw-edge-active,
+  .mw-orbit-slow,
+  .mw-pulse-dot,
+  .mw-enter,
+  .mw-backdrop-in,
+  .mw-tray-up,
+  .mw-stagger-1,
+  .mw-stagger-2,
+  .mw-stagger-3,
+  .mw-stagger-4 {
+    animation: none !important;
+  }
+  * {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Refined scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--mw-color-border-strong);
+  border-radius: 9999px;
+}

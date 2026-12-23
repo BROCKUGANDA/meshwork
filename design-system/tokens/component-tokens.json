@@ -1,0 +1,66 @@
+{
+  "billing": {
+    "planCard": {
+      "paddingDesktop": "24px",
+      "paddingMobile": "20px",
+      "borderRadius": "var(--mw-radius-card)",
+      "background": "var(--mw-color-background-surface)",
+      "border": "var(--mw-color-border-subtle)",
+      "featuredBorder": "var(--mw-color-accent-primary)",
+      "featuredTopBarHeight": "2px",
+      "priceFont": "var(--mw-font-mono)",
+      "priceSize": "1.875rem"
+    },
+    "entitlementMeter": {
+      "trackHeight": "6px",
+      "trackBg": "var(--mw-color-background-elevated)",
+      "fillBg": "var(--mw-color-accent-primary)",
+      "valueFont": "var(--mw-font-mono)",
+      "tabularNums": true
+    },
+    "modeBadgeTextOnly": {
+      "liveTone": "success",
+      "testOrSimulatedTone": "warning",
+      "neverUseSuccessForUnconfigured": true
+    },
+    "checkout": {
+      "maxWidth": "640px",
+      "cardRadius": "18px",
+      "accentBarHeight": "3px",
+      "fieldsGrid": "2 columns >= 400px"
+    }
+  },
+  "email": {
+    "canvas": "#1D191A",
+    "card": "#262020",
+    "border": "#3A3133",
+    "accentBar": "#D8FF29",
+    "ctaBg": "#D8FF29",
+    "ctaInk": "#1D191A",
+    "heading": "#F2EEEA",
+    "body": "#C3BAB7",
+    "meta": "#938A88",
+    "functional": {
+      "success": "#63C991",
+      "warning": "#E7B65B",
+      "danger": "#E87776",
+      "info": "#82B8E6"
+    },
+    "maxWidth": "600px",
+    "headingSize": "25px",
+    "bodySize": "14px",
+    "monoSize": "10px",
+    "detailRowPaddingY": "11px",
+    "ctaRadius": "9px"
+  },
+  "outbox": {
+    "statusTones": {
+      "sent": "success",
+      "simulated": "warning",
+      "failed": "danger",
+      "skipped": "muted"
+    },
+    "previewIframeHeight": "560px",
+    "previewIframeSandbox": ""
+  }
+}

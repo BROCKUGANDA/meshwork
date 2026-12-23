@@ -1,0 +1,23 @@
+node_modules/
+build/
+dist/
+.aistudio/
+coverage/
+.data/
+.playwright-mcp/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json

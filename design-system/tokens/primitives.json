@@ -1,0 +1,80 @@
+{
+  "color": {
+    "surface": {
+      "obsidianEspresso": "#262020",
+      "charcoalSurface": "#302829",
+      "elevatedSurface": "#3A3133",
+      "deepInset": "#1D191A",
+      "warmPaper": "#F5F2EE",
+      "warmCard": "#FFFFFF",
+      "warmSubtle": "#EBE6E0",
+      "warmInset": "#E2DBD3"
+    },
+    "accent": {
+      "electricChartreuse": "#D8FF29",
+      "signalLime": "#B7E52A",
+      "mutedOlive": "#849A37",
+      "oliveInk": "#3F4F0E"
+    },
+    "text": {
+      "warmIvory": "#F2EEEA",
+      "secondary": "#C3BAB7",
+      "muted": "#9A918E",
+      "inkPrimary": "#201B1B",
+      "inkSecondary": "#524947",
+      "inkMuted": "#706563"
+    },
+    "functional": {
+      "success": "#63C991",
+      "warning": "#E7B65B",
+      "danger": "#E87776",
+      "info": "#82B8E6",
+      "successLight": "#1D7044",
+      "warningLight": "#93600B",
+      "dangerLight": "#A83231",
+      "infoLight": "#255B8A"
+    }
+  },
+  "typography": {
+    "fontFamily": {
+      "display": "'Bricolage Grotesque', system-ui, sans-serif",
+      "body": "'DM Sans', system-ui, sans-serif",
+      "mono": "'JetBrains Mono', ui-monospace, monospace"
+    },
+    "scale": {
+      "displayXl": { "size": "clamp(2.6rem, 5vw, 4.5rem)", "lineHeight": 1.02, "tracking": "-0.035em", "weight": 600 },
+      "displayL": { "size": "clamp(2rem, 3.6vw, 3rem)", "lineHeight": 1.08, "tracking": "-0.03em", "weight": 600 },
+      "h1": { "size": "2rem", "lineHeight": 1.15, "tracking": "-0.025em", "weight": 600 },
+      "h2": { "size": "1.5rem", "lineHeight": 1.2, "tracking": "-0.02em", "weight": 600 },
+      "h3": { "size": "1.125rem", "lineHeight": 1.3, "tracking": "-0.01em", "weight": 600 },
+      "body": { "size": "0.9375rem", "lineHeight": 1.6, "weight": 400 },
+      "bodySmall": { "size": "0.8125rem", "lineHeight": 1.5, "weight": 400 },
+      "caption": { "size": "0.75rem", "lineHeight": 1.4, "weight": 500 },
+      "mono": { "size": "0.75rem", "lineHeight": 1.5, "weight": 500 }
+    }
+  },
+  "spacing": {
+    "1": "4px",
+    "2": "8px",
+    "3": "12px",
+    "4": "16px",
+    "5": "20px",
+    "6": "24px",
+    "8": "32px",
+    "10": "40px",
+    "12": "48px",
+    "16": "64px"
+  },
+  "radius": {
+    "control": "8px",
+    "card": "14px",
+    "modal": "18px",
+    "full": "9999px"
+  },
+  "motion": {
+    "easeStandard": "cubic-bezier(0.16, 1, 0.3, 1)",
+    "durationFast": "150ms",
+    "durationStandard": "220ms",
+    "durationSlow": "420ms"
+  }
+}

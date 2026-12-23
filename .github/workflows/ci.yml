@@ -1,0 +1,265 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, unit tests, build & integration suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: meshwork
+          POSTGRES_PASSWORD: meshwork
+          POSTGRES_DB: meshwork
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshwork -d meshwork"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      minio:
+        image: minio/minio:RELEASE.2025-10-15T17-29-55Z
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "curl -f http://localhost:9000/minio/health/live"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: development
+      APP_URL: http://localhost:4331
+      PORT: 4331
+      DATABASE_URL: postgres://meshwork:meshwork@127.0.0.1:5432/meshwork
+      REDIS_URL: redis://127.0.0.1:6379/5
+      S3_ENDPOINT: http://127.0.0.1:9000
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_BUCKET: meshwork-artifacts
+      S3_REGION: us-east-1
+      S3_FORCE_PATH_STYLE: "true"
+      ALLOW_DEMO_LOGIN: "true"
+      DEMO_LOGIN_EMAIL: c.bennett@meridian-fs.example
+      DEMO_LOGIN_PASSWORD: "Meshwork!2026"
+      A2A_SIGNING_SECRET: smoke-a2a-secret
+      ALLOW_PRIVATE_OUTBOUND_TARGETS: "true"
+      PAYSTACK_CURRENCY: USD
+      PAYSTACK_PAYOUTS_ENABLED: "false"
+      PAYSTACK_WEBHOOK_SECRET: whsec_test_secret
+      RESEND_WEBHOOK_SECRET: whsec_c21va2V0ZXN0c2VjcmV0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+      # Phase A: Paystack Test Mode (no live key) so checkout billing smoke runs the local simulator.
+      - name: Start control plane (Paystack Test Mode)
+        run: |
+          nohup ./node_modules/.bin/tsx server.ts > /tmp/meshwork-server.log 2>&1 &
+          echo $! > /tmp/meshwork-server.pid
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:4331/api/v1/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4331/api/v1/health | jq '{ok, infrastructure, paystack: .integrations.paystack.mode}'
+
+      - name: End-to-end smoke suite
+        run: |
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/reset-demo.mjs
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/smoke.mjs
+
+      - name: Signed webhook suite
+        run: |
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/reset-demo.mjs
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/webhook-smoke.mjs
+
+      - name: Network, A2A & evaluator suite
+        run: |
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/reset-demo.mjs
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/network-smoke.mjs
+
+      # Phase B: configured Paystack key pointed at the local mock API used by platform-smoke.mjs.
+      - name: Start control plane (Paystack mock for payouts)
+        run: |
+          kill "$(cat /tmp/meshwork-server.pid)" || true
+          sleep 1
+          pkill -f "tsx server.ts" || true
+          sleep 1
+          PAYSTACK_SECRET_KEY=sk_test_mock_paystack_payouts \
+          PAYSTACK_BASE_URL=http://127.0.0.1:47998 \
+          PAYSTACK_PAYOUTS_ENABLED=true \
+          PAYSTACK_FX_RATES='{"KES":129}' \
+          nohup ./node_modules/.bin/tsx server.ts > /tmp/meshwork-platform.log 2>&1 &
+          echo $! > /tmp/meshwork-server.pid
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:4331/api/v1/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4331/api/v1/health | jq '{ok, paystack: .integrations.paystack.mode, payoutsEnabled: .integrations.paystack.payoutsEnabled}'
+
+      - name: Platform suite (pgvector, MinIO, Paystack payouts)
+        run: |
+          SMOKE_BASE_URL=http://127.0.0.1:4331 node scripts/reset-demo.mjs
+          SMOKE_BASE_URL=http://127.0.0.1:4331 SMOKE_PAYSTACK_WEBHOOK_SECRET=whsec_test_secret node scripts/platform-smoke.mjs
+
+      - name: Server logs on failure
+        if: failure()
+        run: |
+          tail -n 120 /tmp/meshwork-server.log || true
+          tail -n 120 /tmp/meshwork-platform.log || true
+
+  oidc:
+    name: OIDC SSO end-to-end (local OpenID Provider)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: meshwork
+          POSTGRES_PASSWORD: meshwork
+          POSTGRES_DB: meshwork
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshwork -d meshwork"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: development
+      APP_URL: http://127.0.0.1:4332
+      PORT: 4332
+      DATABASE_URL: postgres://meshwork:meshwork@127.0.0.1:5432/meshwork
+      OIDC_ISSUER_URL: http://127.0.0.1:48001
+      OIDC_CLIENT_ID: meshwork-smoke
+      OIDC_CLIENT_SECRET: sso-smoke-secret
+      OIDC_PROVIDER_NAME: Smoke IdP
+      ALLOW_DEMO_LOGIN: "true"
+      A2A_SIGNING_SECRET: smoke-a2a-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Start control plane with OIDC configured
+        run: |
+          nohup ./node_modules/.bin/tsx server.ts > /tmp/meshwork-oidc.log 2>&1 &
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:4332/api/v1/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4332/api/v1/auth/config
+      - run: SMOKE_BASE_URL=http://127.0.0.1:4332 node scripts/oidc-smoke.mjs
+      - name: Server logs on failure
+        if: failure()
+        run: tail -n 120 /tmp/meshwork-oidc.log
+
+  demo-agents:
+    name: Seeded demo agent network reachability
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: meshwork
+          POSTGRES_PASSWORD: meshwork
+          POSTGRES_DB: meshwork
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U meshwork -d meshwork"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      NODE_ENV: development
+      APP_URL: http://localhost:4333
+      PORT: 4333
+      DATABASE_URL: postgres://meshwork:meshwork@127.0.0.1:5432/meshwork
+      ALLOW_DEMO_LOGIN: "true"
+      A2A_SIGNING_SECRET: smoke-a2a-secret
+      ALLOW_PRIVATE_OUTBOUND_TARGETS: "true"
+      DEMO_AGENT_NETWORK_BASE_PORT: "47990"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Start local demo agent network
+        run: nohup ./node_modules/.bin/tsx scripts/demo-agent-network.ts > /tmp/meshwork-demo-agents.log 2>&1 &
+      - name: Start control plane with demo agent network enabled
+        run: |
+          nohup ./node_modules/.bin/tsx server.ts > /tmp/meshwork-demo.log 2>&1 &
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:4333/api/v1/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:4333/api/v1/health | jq '{ok}'
+      - run: SMOKE_BASE_URL=http://127.0.0.1:4333 node scripts/demo-network-smoke.mjs
+      - name: Logs on failure
+        if: failure()
+        run: |
+          tail -n 80 /tmp/meshwork-demo.log || true
+          tail -n 80 /tmp/meshwork-demo-agents.log || true
+
+  infra:
+    name: Infrastructure (Docker build, Terraform validate, k6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build container image
+        run: docker build -t meshwork:ci .
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+      - name: Terraform format & validate
+        working-directory: infra/terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: k6 script syntax check
+        run: |
+          curl -fsSL https://github.com/grafana/k6/releases/download/v1.1.0/k6-v1.1.0-linux-amd64.tar.gz | tar -xz
+          ./k6-v1.1.0-linux-amd64/k6 inspect loadtest/k6.js

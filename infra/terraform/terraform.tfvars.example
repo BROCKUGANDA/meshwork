@@ -1,0 +1,28 @@
+# Copy to terraform.tfvars and fill in. Keep terraform.tfvars out of version control.
+project_name = "meshwork"
+environment  = "staging"
+aws_region   = "eu-central-1"
+
+# Build & push the image first (see README / CI):
+#   docker build -t <ecr_repository_url>:v1 .
+container_image = ""
+
+app_url         = ""
+certificate_arn = ""
+
+allow_demo_login    = false
+paystack_currency   = "USD"
+paystack_fx_rates   = "{\"KES\":129}"
+paystack_payouts_enabled = false
+
+a2a_signing_secret     = ""
+paystack_secret_key    = ""
+paystack_public_key    = ""
+paystack_webhook_secret = ""
+resend_api_key         = ""
+resend_from_email      = "MESHWORK <notifications@your-verified-domain.com>"
+resend_webhook_secret  = ""
+
+oidc_issuer_url    = ""
+oidc_client_id     = ""
+oidc_client_secret = ""
