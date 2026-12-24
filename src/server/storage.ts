@@ -59,7 +59,7 @@ export function getStorageConfig(): StorageConfig {
     secretKey,
     bucket: (process.env.S3_BUCKET || 'meshwork-artifacts').trim(),
     region: (process.env.S3_REGION || 'us-east-1').trim(),
-    maxUploadBytes: (Number.isFinite(maxMb) && maxMb > 0 ? maxMb : 25) * 1024 * 1024,
+    maxUploadBytes: Math.min((Number.isFinite(maxMb) && maxMb > 0 ? maxMb : 25) * 1024 * 1024, 64 * 1024 * 1024),
   };
 }
 
@@ -149,7 +149,18 @@ export function registerStorageRoutes(
 ): void {
   const { sendError, broadcastEvent } = helpers;
   const maxBytes = getStorageConfig().maxUploadBytes;
-  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: maxBytes, files: 1 } });
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: maxBytes,
+      files: 1,
+      fields: 24,
+      parts: 32,
+      fieldNameSize: 128,
+      fieldSize: 1024 * 1024,
+      fieldArrayIndexLimit: 64,
+    },
+  });
 
   app.get('/api/v1/storage/status', (_req, res) => {
     res.json(getStorageStatus());
@@ -160,8 +171,11 @@ export function registerStorageRoutes(
     upload.single('file')(req, res, async (uploadErr: unknown) => {
       if (uploadErr) {
         const message = uploadErr instanceof Error ? uploadErr.message : 'Upload failed';
-        return sendError(res, 400, message.includes('File too large') ? `File exceeds the ${Math.round(maxBytes / (1024 * 1024))}MB upload limit.` : message, 'UPLOAD_ERROR');
+        return sendError(res, 400, message.includes('File too large') ? `File exceeds the ${Math.floor(maxBytes / (1024 * 1024))}MB upload limit.` : message, 'UPLOAD_ERROR');
       }
+      let uploadedKey: string | null = null;
+      let persisted = false;
+      let rollbackState: (() => void) | null = null;
       try {
         const state = loadState();
         const ws = state.workspaces.find((w) => w.id === req.params.id);
@@ -172,9 +186,18 @@ export function registerStorageRoutes(
         if (!connected) return sendError(res, 503, 'Object storage is not connected. Configure MinIO/S3 before uploading binary deliverables.', 'STORAGE_UNAVAILABLE');
 
         const title = String((req.body?.title || file.originalname || 'Deliverable')).trim().slice(0, 120);
-        const criterion = String((req.body?.criterion || ws.artifacts.length === 0 ? 'Deliverable integrity and acceptance evidence' : '').trim()).slice(0, 200) || 'Deliverable integrity and acceptance evidence';
+        const supplied = typeof req.body?.criterion === 'string' ? req.body.criterion.trim() : '';
+        const criterionRaw = supplied || (ws.artifacts.length === 0 ? 'Deliverable integrity and acceptance evidence' : '');
+        const criterion = criterionRaw.trim().slice(0, 200) || 'Deliverable integrity and acceptance evidence';
         const summary = String((req.body?.summary || `Uploaded deliverable ${file.originalname || title}`)).trim().slice(0, 400);
-        const submittedBy = String((req.body?.submittedBy || req.auth?.email || 'Workspace user')).trim().slice(0, 80);
+        // Actor of record comes from the authenticated identity only; a client-supplied
+        // submittedBy field is ignored so the audit trail cannot be forged.
+        const authEmail = typeof req.auth?.email === 'string' ? req.auth.email.trim() : '';
+        const apiKeyActor =
+          req.auth?.authType === 'apiKey'
+            ? `API key ${String(req.auth.apiKeyName || req.auth.apiKeyId || 'unknown').trim()}`
+            : '';
+        const submittedBy = String(authEmail || apiKeyActor || 'Workspace user').trim().slice(0, 80);
         const now = new Date().toISOString();
         const artifactId = `art-${crypto.randomBytes(4).toString('hex')}`;
         const fullSha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
@@ -185,6 +208,7 @@ export function registerStorageRoutes(
           'X-Amz-Meta-Workspace': ws.id,
           'X-Amz-Meta-Sha256': fullSha256,
         });
+        uploadedKey = storageKey;
 
         const format = (file.originalname?.includes('.') ? file.originalname.split('.').pop() : contentType.split('/').pop())?.toUpperCase().slice(0, 12) || 'BINARY';
         const artifact = {
@@ -202,6 +226,15 @@ export function registerStorageRoutes(
           storageProvider: 'minio' as const,
           contentType,
           sizeBytes: file.size,
+        };
+        const priorStatus = ws.status;
+        rollbackState = () => {
+          ws.artifacts = ws.artifacts.filter((a) => a.id !== artifactId);
+          ws.evidence = ws.evidence.filter((e) => e.id !== evidence.id);
+          ws.events = ws.events.filter((e) => !(e.type === 'artifact_submitted' && e.timestamp === now && e.actor === submittedBy));
+          state.auditLog = state.auditLog.filter((a) => a.resource !== `${ws.id}:${artifactId}`);
+          state.notifications = state.notifications.filter((n) => !(n.timestamp === now && n.category === 'verification' && n.targetRoute === `/app/workspaces/${ws.id}`));
+          ws.status = priorStatus;
         };
         ws.artifacts.unshift(artifact);
         const evidence = {
@@ -285,6 +318,7 @@ export function registerStorageRoutes(
         );
         await indexArtifact(state, ws.id, artifactId);
         saveState(state);
+        persisted = true;
         broadcastEvent({ type: 'artifact_submitted', summary: `Deliverable "${title}" uploaded`, timestamp: now });
         res.status(201).json({
           artifact,
@@ -294,7 +328,19 @@ export function registerStorageRoutes(
         });
       } catch (err) {
         console.error('[storage] upload error:', err instanceof Error ? err.message : err);
-        sendError(res, 502, `Object storage upload failed: ${err instanceof Error ? err.message : 'unknown error'}`, 'STORAGE_UPLOAD_FAILED');
+        // Roll back anything the failed attempt already stored so a retry cannot
+        // leave orphan objects or double-store duplicates.
+        if (uploadedKey && !persisted) {
+          await removeObject(uploadedKey).catch(() => undefined);
+        }
+        if (rollbackState && !persisted) {
+          try {
+            rollbackState();
+          } catch {
+            /* in-memory revert is best-effort */
+          }
+        }
+        sendError(res, 502, 'Object storage upload failed.', 'STORAGE_UPLOAD_FAILED');
       }
     });
   });
@@ -312,18 +358,22 @@ export function registerStorageRoutes(
       const filename = safeFilename(`${art.title}-${art.id}.${(art.format || 'bin').toLowerCase()}`);
       res.setHeader('Content-Type', art.contentType || 'application/octet-stream');
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      if (typeof art.sizeBytes === 'number') res.setHeader('Content-Length', String(art.sizeBytes));
-      res.setHeader('X-Content-SHA256', art.sha256 || '');
+      // No Content-Length from stale metadata: stream chunked so a mid-stream
+      // failure is detectable instead of a silently truncated body.
       res.setHeader('Cache-Control', 'private, no-store');
       stream.on('error', (err: Error) => {
         console.error('[storage] download stream error:', err.message);
         if (!res.headersSent) sendError(res, 502, 'Object storage read failed.', 'STORAGE_READ_FAILED');
-        else res.destroy();
+        else {
+          // Headers already sent: destroy with an explicit error so the client
+          // sees a failed transfer rather than a truncated 200.
+          res.destroy(new Error('Object storage read stream failed.'));
+        }
       });
       stream.pipe(res);
     } catch (err) {
       console.error('[storage] download error:', err instanceof Error ? err.message : err);
-      if (!res.headersSent) sendError(res, 502, `Object storage read failed: ${err instanceof Error ? err.message : 'unknown error'}`, 'STORAGE_READ_FAILED');
+      if (!res.headersSent) sendError(res, 502, 'Object storage read failed.', 'STORAGE_READ_FAILED');
     }
   });
 }

@@ -65,6 +65,14 @@ export function getCacheStatus() {
   };
 }
 
+const INCR_FIRST_SEEN_EXPIRE = `
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+  redis.call('EXPIRE', KEYS[1], ARGV[1])
+end
+return count
+`;
+
 export async function rateLimitCheck(
   key: string,
   limit: number,
@@ -74,16 +82,20 @@ export async function rateLimitCheck(
   if (connected && redis) {
     try {
       const redisKey = `ratelimit:${key}`;
-      const count = await redis.incr(redisKey);
-      if (count === 1) await redis.expire(redisKey, windowSeconds);
-      const ttl = await redis.ttl(redisKey);
+      // INCR and the first-seen EXPIRE run as one atomic script: a failover
+      // between them can no longer strand a counter without a TTL (429-forever).
+      const count = Number(await redis.eval(INCR_FIRST_SEEN_EXPIRE, 1, redisKey, String(windowSeconds)));
+      const ttl = Number(await redis.ttl(redisKey));
       return {
         allowed: count <= limit,
         remaining: Math.max(0, limit - count),
-        resetAt: now + Math.max(1, ttl) * 1000,
+        resetAt: now + (ttl > 0 ? ttl : windowSeconds) * 1000,
       };
     } catch {
-      // fall through to memory
+      // Limiter backend failure fails CLOSED: unthrottled traffic must never be
+      // the fallback state, so surface the error to the middleware (503) instead
+      // of silently counting in this process only.
+      throw new Error('Rate limiter backend unavailable.');
     }
   }
   if (now - lastPrune > 5 * 60_000) {
@@ -96,8 +108,11 @@ export async function rateLimitCheck(
   if (!bucket || now > bucket.resetAt) {
     memoryWindows.set(key, { count: 1, resetAt: now + windowSeconds * 1000 });
     if (memoryWindows.size > 5000) {
-      const oldest = memoryWindows.keys().next().value;
-      if (oldest) memoryWindows.delete(oldest);
+      // Evict expired buckets only; an active bucket mid-window is never dropped
+      // (dropping it would reset that client's allowance on demand).
+      for (const [k, v] of [...memoryWindows.entries()]) {
+        if (now > v.resetAt) memoryWindows.delete(k);
+      }
     }
     return { allowed: true, remaining: limit - 1, resetAt: now + windowSeconds * 1000 };
   }

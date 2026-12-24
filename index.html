@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
@@ -12,6 +12,22 @@
     <meta name="author" content="AI AZIMARA" />
     <meta name="application-name" content="MESHWORK" />
     <meta name="theme-color" content="#0B0908" />
+    <script>
+      (function () {
+        try {
+          var stored = null;
+          try { stored = localStorage.getItem('meshwork-theme'); } catch (e) { stored = null; }
+          var dark;
+          if (stored === 'dark') dark = true;
+          else if (stored === 'light') dark = false;
+          else dark = true; // brand default: MESHWORK dark/espresso unless an explicit light choice is stored
+          document.documentElement.classList.toggle('dark', dark);
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute('content', dark ? '#0B0908' : '#F5F2EE');
+        } catch (e) {}
+      })();
+    </script>
     <link rel="canonical" href="https://meshwork.aiazimara.com/" />
 
     <meta property="og:type" content="website" />

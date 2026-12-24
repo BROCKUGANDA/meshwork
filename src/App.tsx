@@ -27,6 +27,7 @@ import { ApiError, apiRequest } from './lib/api';
 import { LoginPage, type AuthPayload } from './pages/LoginPage';
 import { MwBrandGlyph } from './components/mw/MwMarks';
 import { MwCommandPalette } from './components/mw/MwCommandPalette';
+import { MwErrorBoundary } from './components/mw/MwErrorBoundary';
 import { LandingPage } from './pages/LandingPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { MarketplacePage } from './pages/MarketplacePage';
@@ -77,6 +78,23 @@ const NAV_GROUPS = [
   },
 ];
 
+function getInitialTheme(): boolean {
+  try {
+    const stored = localStorage.getItem('meshwork-theme');
+    if (stored === 'dark') return true;
+    if (stored === 'light') return false;
+  } catch {
+    // Storage blocked; fall through to the OS preference below.
+  }
+  try {
+    // Brand default is dark (MESHWORK espresso) unless the user stored an
+    // explicit light choice; OS preference no longer overrides the brand.
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 function getInitialRoute(): string {
   const params = new URLSearchParams(window.location.search);
   if (params.get('autostart') === '1') return '/app/overview';
@@ -98,7 +116,7 @@ export default function App() {
   const [metrics, setMetrics] = useState<PublicMetrics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [isDark, setIsDark] = useState(true);
+  const [isDark, setIsDark] = useState(getInitialTheme());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -161,23 +179,116 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
+    try {
+      const stored = localStorage.getItem('meshwork-theme');
+      const noStored = stored !== 'dark' && stored !== 'light';
+      // Only persist an explicit choice: an untouched OS preference must keep
+      // following the system until the user toggles.
+      if (!noStored || isDark !== getInitialTheme()) {
+        localStorage.setItem('meshwork-theme', isDark ? 'dark' : 'light');
+      }
+    } catch {
+      /* storage blocked; theme still applies for this session */
+    }
+    document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) themeMeta.setAttribute('content', isDark ? '#0B0908' : '#F5F2EE');
   }, [isDark]);
 
   // Listen to SSE live execution updates once authenticated.
+  // Bounded reconnect with backoff, one debounced resync refresh per burst, and a
+  // resync call whenever the stream comes back after an error.
   useEffect(() => {
     if (!auth?.authenticated) return;
-    const es = new EventSource('/api/v1/events/stream');
-    es.onmessage = (evt) => {
-      try {
-        const data = JSON.parse(evt.data);
-        if (data?.type && data.type !== 'connected') {
-          refresh().catch(() => {});
+    let es: EventSource | null = null;
+    let closed = false;
+    let attempts = 0;
+    const MAX_RECONNECT_ATTEMPTS = 6;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let resyncOnOpen = false;
+
+    const debouncedRefresh = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        refresh().catch(() => {});
+      }, 400);
+    };
+
+    const stop = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          /* already dead */
         }
-      } catch {
-        // Ignore malformed heartbeats
+        es = null;
       }
     };
-    return () => es.close();
+
+    const open = () => {
+      es = new EventSource('/api/v1/events/stream');
+      es.onopen = () => {
+        attempts = 0;
+        if (resyncOnOpen) {
+          resyncOnOpen = false;
+          debouncedRefresh();
+        }
+      };
+      es.onmessage = (evt) => {
+        try {
+          const data = JSON.parse(evt.data);
+          if (data?.type && data.type !== 'connected') {
+            debouncedRefresh();
+          }
+        } catch {
+          // Ignore malformed heartbeats
+        }
+      };
+      es.onerror = () => {
+        if (!auth?.authenticated || closed) {
+          stop();
+          return;
+        }
+        attempts += 1;
+        if (attempts >= MAX_RECONNECT_ATTEMPTS) {
+          // Give up reconnecting until the session reloads or refreshes state;
+          // never retry forever against a dead or 401 endpoint.
+          stop();
+          return;
+        }
+        resyncOnOpen = true;
+        stop();
+        const backoff = Math.min(1000 * 2 ** (attempts - 1), 10000);
+        reconnectTimer = setTimeout(() => {
+          if (!closed && auth?.authenticated) open();
+        }, backoff);
+      };
+    };
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (closed || !auth?.authenticated) return;
+      if (es && es.readyState !== EventSource.CLOSED) return;
+      attempts = 0;
+      resyncOnOpen = true;
+      open();
+    };
+    window.addEventListener('visibilitychange', onVisible);
+    open();
+    return () => {
+      closed = true;
+      window.removeEventListener('visibilitychange', onVisible);
+      stop();
+    };
   }, [auth?.authenticated, refresh]);
 
   const handleAuthenticated = useCallback(
@@ -230,9 +341,12 @@ export default function App() {
         showToast(`Switched to ${payload.tenant.name}`);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unable to switch organization', 'error');
+        // Surface the failure so the spinner branch is never permanent: the
+        // `error && !state` retry screen replaces it.
+        setError(err instanceof Error ? err.message : 'Unable to switch organization');
       }
     },
-    [refresh, showToast]
+    [refresh, showToast, setError]
   );
 
   useEffect(() => {
@@ -240,6 +354,22 @@ export default function App() {
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
   }, []);
+
+  // Normalize trailing-slash deep links (and bare /app) without adding history
+  // entries, so unknown-route matching never sees them as 404s.
+  useEffect(() => {
+    const raw = window.location.pathname;
+    if (raw.length > 1 && raw.endsWith('/')) {
+      const stripped = raw.replace(/\/+$/, '') || '/';
+      window.history.replaceState({}, '', stripped + window.location.search);
+      setRoute(stripped + window.location.search);
+      return;
+    }
+    if (raw === '/app') {
+      window.history.replaceState({}, '', '/app/overview' + window.location.search);
+      setRoute('/app/overview' + window.location.search);
+    }
+  }, [route]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -272,6 +402,9 @@ export default function App() {
   }, [auth?.authenticated, route, navigate]);
 
   const [pathname, searchStr] = route.split('?');
+  // Trailing slashes normalized for matching; the URL itself is corrected by the
+  // redirect below so bookmarks like /app/tasks/ keep working.
+  const normPathname = pathname.length > 1 && pathname.endsWith('/') ? pathname.replace(/\/+$/, '') : pathname;
   const searchParams = new URLSearchParams(searchStr || '');
   const unreadCount = state?.notifications.filter((n) => !n.read).length || 0;
 
@@ -309,27 +442,29 @@ export default function App() {
       );
     }
     return (
-      <>
+      <MwErrorBoundary name="landing">
         <LandingPage metrics={landingMetrics} categories={landingCategories} onEnterApp={(r) => navigate(r || '/app/overview')} />
         {toast && (
           <div className="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-[10px] border border-[var(--mw-color-border-strong)] bg-[var(--mw-color-background-surface)] text-xs font-medium text-[var(--mw-color-text-primary)]">
             {toast.message}
           </div>
         )}
-      </>
+      </MwErrorBoundary>
     );
   }
 
   // Any other route requires an authenticated session.
   if (!auth?.authenticated) {
     const loginRedirect =
-      pathname === '/login' ? searchParams.get('next') || '/app/overview' : route;
+      normPathname === '/login' ? searchParams.get('next') || '/app/overview' : route;
     return (
-      <LoginPage
-        redirectTo={loginRedirect}
-        onAuthenticated={handleAuthenticated}
-        onBackToHome={() => navigate('/')}
-      />
+      <MwErrorBoundary name="login">
+        <LoginPage
+          redirectTo={loginRedirect}
+          onAuthenticated={handleAuthenticated}
+          onBackToHome={() => navigate('/')}
+        />
+      </MwErrorBoundary>
     );
   }
 
@@ -364,9 +499,9 @@ export default function App() {
   }
 
   // Checkout return / sandbox simulator (authenticated, reference-scoped)
-  if (pathname === '/billing/checkout') {
+  if (normPathname === '/billing/checkout') {
     return (
-      <>
+      <MwErrorBoundary name="checkout">
         <CheckoutPage
           reference={searchParams.get('reference') || ''}
           onNavigate={navigate}
@@ -385,24 +520,24 @@ export default function App() {
             {toast.message}
           </div>
         )}
-      </>
+      </MwErrorBoundary>
     );
   }
 
   // Parse parameterized routes
-  const agentMatch = pathname.match(/^\/app\/agents\/([^/]+)$/);
-  const taskMatch = pathname.match(/^\/app\/tasks\/([^/]+)$/);
-  const wsMatch = pathname.match(/^\/app\/workspaces\/([^/]+)$/);
+  const agentMatch = normPathname.match(/^\/app\/agents\/([^/]+)$/);
+  const taskMatch = normPathname.match(/^\/app\/tasks\/([^/]+)$/);
+  const wsMatch = normPathname.match(/^\/app\/workspaces\/([^/]+)$/);
 
   const activeNavLabel = (() => {
     if (agentMatch) return 'Agent Profile';
     if (taskMatch) return 'Assignment Details';
     if (wsMatch) return 'Collaboration Workspace';
     for (const group of NAV_GROUPS) {
-      const hit = group.items.find((i) => pathname.startsWith(i.path));
+      const hit = group.items.find((i) => normPathname === i.path || normPathname.startsWith(`${i.path}/`));
       if (hit) return hit.label;
     }
-    return 'Overview';
+    return 'Not found';
   })();
 
   const renderMainContent = () => {
@@ -417,7 +552,7 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/marketplace') {
+    if (normPathname === '/app/marketplace') {
       return (
         <MarketplacePage
           state={state}
@@ -428,16 +563,16 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/teams') {
+    if (normPathname === '/app/teams') {
       return <TeamsPage state={state} onNavigate={navigate} onRefresh={refresh} onToast={showToast} />;
     }
-    if (pathname === '/app/contracts') {
+    if (normPathname === '/app/contracts') {
       return <ContractsPage state={state} onNavigate={navigate} onRefresh={refresh} onToast={showToast} />;
     }
-    if (pathname === '/app/activity') {
+    if (normPathname === '/app/activity') {
       return <ActivityPage state={state} onNavigate={navigate} onRefresh={refresh} onToast={showToast} />;
     }
-    if (pathname === '/app/tasks' || taskMatch) {
+    if (normPathname === '/app/tasks' || taskMatch) {
       return (
         <TasksPage
           state={state}
@@ -449,7 +584,7 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/workspaces' || wsMatch) {
+    if (normPathname === '/app/workspaces' || wsMatch) {
       return (
         <WorkspacePage
           state={state}
@@ -460,7 +595,7 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/verification') {
+    if (normPathname === '/app/verification') {
       return (
         <VerificationPage
           state={state}
@@ -470,7 +605,7 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/billing') {
+    if (normPathname === '/app/billing') {
       return (
         <BillingPage
           state={state}
@@ -481,7 +616,7 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/payments') {
+    if (normPathname === '/app/payments') {
       return (
         <PaymentsPage
           state={state}
@@ -491,22 +626,40 @@ export default function App() {
         />
       );
     }
-    if (pathname === '/app/analytics') {
+    if (normPathname === '/app/analytics') {
       return <AnalyticsPage state={state} />;
     }
-    if (pathname === '/organization') {
+    if (normPathname === '/organization') {
       return <OrganizationPage state={state} onRefresh={refresh} onToast={showToast} />;
     }
-    if (pathname === '/developers') {
+    if (normPathname === '/developers') {
       return <DevelopersPage state={state} onNavigate={navigate} onRefresh={refresh} onToast={showToast} />;
     }
-    if (pathname === '/admin') {
+    if (normPathname === '/admin') {
       return <AdminPage state={state} onRefresh={refresh} onToast={showToast} />;
     }
-    return <OverviewPage state={state} onNavigate={navigate} />;
+    if (normPathname === '/app/overview') {
+      return <OverviewPage state={state} onNavigate={navigate} />;
+    }
+    return (
+      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3 text-center px-4">
+        <h2 className="text-lg font-semibold text-[var(--mw-color-text-primary)]">Page not found</h2>
+        <p className="text-sm text-[var(--mw-color-text-secondary)]">
+          The workspace page <span className="font-mono-tech break-all">{normPathname}</span> does not exist.
+        </p>
+        <button
+          type="button"
+          onClick={() => navigate('/app/overview')}
+          className="px-4 py-2 rounded-[8px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-sm font-semibold"
+        >
+          Back to Overview
+        </button>
+      </div>
+    );
   };
 
   return (
+    <MwErrorBoundary name="workspace">
     <div className="min-h-screen flex bg-[var(--mw-color-background-primary)] text-[var(--mw-color-text-primary)]">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex flex-col w-[248px] shrink-0 border-r border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-inset)] sticky top-0 h-screen">
@@ -789,5 +942,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </MwErrorBoundary>
   );
 }

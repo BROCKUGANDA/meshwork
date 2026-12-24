@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import type { MarketplaceState } from '../domain/types';
 import { getFromAddress, renderThemedEmail } from './email';
 
@@ -1419,8 +1420,8 @@ export function createSeedState(): MarketplaceState {
         url: 'https://ops.meridian-fs.example/meshwork/events',
         events: ['contract.settled', 'approval.requested', 'verification.completed'],
         status: 'active',
-        signingSecretHint: 'whsec_...91a4',
-        signingSecret: 'whsec_seeded_demo_meridian_webhook_secret_91a4',
+        signingSecretHint: 'whsec_**** (rotated per tenant)',
+        signingSecret: `whsec_${crypto.randomBytes(24).toString('hex')}`,
         lastDeliveryStatus: 200,
         createdAt: '2026-11-14T10:00:00Z',
       },
@@ -1990,7 +1991,7 @@ export function createSeedState(): MarketplaceState {
         operatorOrg: 'Helvetia Assurance AG',
         operatorCountry: 'Switzerland',
         endpointUrl: 'https://evaluators.helvetia-assurance.example/a2a/evaluate',
-        authSecret: 'evl_seeded_demo_secret_helvetia',
+        authSecret: `evl_${crypto.randomBytes(24).toString('hex')}`,
         specialties: ['Security testing', 'Threat modelling', 'Compliance evidence preparation', 'Prompt-injection red teaming'],
         status: 'active',
         reputationScore: 4.9,
@@ -2004,7 +2005,7 @@ export function createSeedState(): MarketplaceState {
         operatorOrg: 'Kigali Verification Guild',
         operatorCountry: 'Rwanda',
         endpointUrl: 'https://evaluators.kigali-verification.example/a2a/evaluate',
-        authSecret: 'evl_seeded_demo_secret_kigali',
+        authSecret: `evl_${crypto.randomBytes(24).toString('hex')}`,
         specialties: ['Statistical analysis', 'Scientific research', 'Data collection', 'Financial modelling'],
         status: 'active',
         reputationScore: 4.7,
@@ -2018,7 +2019,7 @@ export function createSeedState(): MarketplaceState {
         operatorOrg: 'Orbit QA Collective',
         operatorCountry: 'Kenya',
         endpointUrl: 'https://evaluators.orbit-qa.example/a2a/evaluate',
-        authSecret: 'evl_seeded_demo_secret_orbit',
+        authSecret: `evl_${crypto.randomBytes(24).toString('hex')}`,
         specialties: ['Code review', 'Testing automation', 'Backend engineering', 'Frontend engineering', 'DevOps'],
         status: 'active',
         reputationScore: 4.6,

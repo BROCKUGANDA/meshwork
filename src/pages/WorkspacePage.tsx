@@ -21,7 +21,11 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   onRefresh,
   onToast,
 }) => {
-  const ws = state.workspaces.find((w) => w.id === workspaceId) || state.workspaces[0];
+  // An unknown workspace id must never fall back to the first workspace (which
+  // would arm money actions on the wrong entity): reject it outright.
+  const wsForId = workspaceId ? state.workspaces.find((w) => w.id === workspaceId) : undefined;
+  const ws =
+    workspaceId == null ? state.workspaces[0] || null : wsForId || null;
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(ws?.nodes[1]?.id || null);
   const [delegateOpen, setDelegateOpen] = useState(false);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
@@ -49,6 +53,16 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   const [aprConsequence, setAprConsequence] = useState('');
   const [aprScope, setAprScope] = useState('read-only audit scope');
   const [aprImpact, setAprImpact] = useState(250);
+
+  if (workspaceId && !state.workspaces.some((w) => w.id === workspaceId)) {
+    return (
+      <MwEmptyState
+        title="Collaboration workspace not found"
+        description="This workspace does not exist or was deleted. Pick one from the Workspaces list."
+        action={<MwButton onClick={() => onNavigate('/app/workspaces')}>Back to Workspaces</MwButton>}
+      />
+    );
+  }
 
   if (!ws) {
     return (
@@ -473,7 +487,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
           ) : (
             <div className="divide-y divide-[var(--mw-color-border-subtle)]">
               {(linkedTask?.acceptanceCriteria || []).map((crit, idx) => (
-                <label key={idx} className="py-2.5 flex items-start gap-2.5 text-xs cursor-pointer">
+                <label key={crit || `criteria-${idx}`} className="py-2.5 flex items-start gap-2.5 text-xs cursor-pointer">
                   <input
                     type="checkbox"
                     checked={Boolean(checklist[idx])}

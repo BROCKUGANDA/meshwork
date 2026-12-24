@@ -9,16 +9,22 @@ import type { PublicMetrics } from '../domain/types';
 import {
   AuthError,
   clearSessionCookie,
+  cookieSecure,
   demoLogin,
-  extractSessionToken,
   getSessionByToken,
   initAuth,
   isDemoLoginEnabled,
   listUserMemberships,
   loginAccount,
+  parseCookies,
   registerAccount,
+  resolveRequestSession,
+  revokeAllSessionsForUser,
   revokeSessionToken,
+  SESSION_COOKIE,
+  sessionCookieName,
   setSessionCookie,
+  touchSession,
   switchTenantForContext,
   type AuthContext,
 } from './auth';
@@ -97,8 +103,8 @@ export function registerAuthRoutes(app: Express, helpers: AuthRouteHelpers): voi
 
   app.get('/api/v1/auth/me', async (req: Request, res: Response) => {
     try {
-      const token = extractSessionToken(req);
-      const ctx = token ? await getSessionByToken(token) : null;
+      const resolved = await resolveRequestSession(req);
+      const ctx = resolved.ctx;
       if (!ctx) {
         const sso = ssoConfiguration();
         res.json({
@@ -111,6 +117,7 @@ export function registerAuthRoutes(app: Express, helpers: AuthRouteHelpers): voi
         });
         return;
       }
+      void touchSession(ctx.sessionHash).catch(() => undefined);
       res.json(await authPayload(ctx));
     } catch (err) {
       console.error('[auth] /me error:', err instanceof Error ? err.message : err);
@@ -171,8 +178,17 @@ export function registerAuthRoutes(app: Express, helpers: AuthRouteHelpers): voi
 
   app.post('/api/v1/auth/logout', async (req: Request, res: Response) => {
     try {
-      const token = extractSessionToken(req);
-      if (token) await revokeSessionToken(token);
+      // Logout is scoped to the caller's own session: only the cookie-bound
+      // session may be revoked, so a stolen header bearer cannot kill another
+      // user's session.
+      const cookies = parseCookies(req.headers.cookie);
+      const secure = cookieSecure();
+      const hostName = sessionCookieName(secure);
+      const cookieToken = cookies[hostName] || cookies[SESSION_COOKIE] || null;
+      if (cookieToken) {
+        const ctx = cookieToken ? await getSessionByToken(cookieToken) : null;
+        if (ctx) await revokeSessionToken(cookieToken);
+      }
     } catch {
       /* best effort */
     }
@@ -180,15 +196,33 @@ export function registerAuthRoutes(app: Express, helpers: AuthRouteHelpers): voi
     res.json({ ok: true });
   });
 
+  app.post('/api/v1/auth/logout-all', async (req: Request, res: Response) => {
+    try {
+      const cookies = parseCookies(req.headers.cookie);
+      const secure = cookieSecure();
+      const hostName = sessionCookieName(secure);
+      const cookieToken = cookies[hostName] || cookies[SESSION_COOKIE] || null;
+      const ctx = cookieToken ? await getSessionByToken(cookieToken) : null;
+      if (!ctx) return sendError(res, 401, 'Sign in first.', 'AUTH_REQUIRED');
+      await revokeAllSessionsForUser(ctx.user.id);
+      clearSessionCookie(res);
+      res.json({ ok: true, revokedAll: true });
+    } catch (err) {
+      if (err instanceof AuthError) return sendError(res, err.status, err.message, err.code);
+      console.error('[auth] logout-all error:', err instanceof Error ? err.message : err);
+      sendError(res, 500, 'Unable to sign out everywhere.', 'AUTH_INTERNAL_ERROR');
+    }
+  });
+
   app.post('/api/v1/auth/switch-tenant', async (req: Request, res: Response) => {
     const parsed = z.object({ tenantId: z.string().min(2) }).safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'tenantId is required.', 'VALIDATION_ERROR');
     try {
-      const token = extractSessionToken(req);
-      const ctx = token ? await getSessionByToken(token) : null;
+      const resolved = await resolveRequestSession(req);
+      const ctx = resolved.ctx;
       if (!ctx) return sendError(res, 401, 'Sign in first.', 'AUTH_REQUIRED');
       const result = await switchTenantForContext(ctx, parsed.data.tenantId, req.header('user-agent'));
-      if (token) await revokeSessionToken(token);
+      if (resolved.token) await revokeSessionToken(resolved.token);
       setSessionCookie(res, result.token, result.expiresAt);
       res.json(await authPayload(result.context));
     } catch (err) {

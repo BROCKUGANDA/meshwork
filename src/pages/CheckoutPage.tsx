@@ -5,6 +5,7 @@ import { getBillingAddon, getBillingPlan } from '../domain/billing';
 import { MwBrandGlyph } from '../components/mw/MwMarks';
 import { MwButton, MwStatusText, formatShortDate } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { isSafeExternalUrl } from '../components/mw/urlSafety';
 
 export const CheckoutPage: React.FC<{
   reference: string;
@@ -272,7 +273,7 @@ export const CheckoutPage: React.FC<{
                       : 'Paystack has not confirmed this payment yet. If you completed checkout, verify again in a moment.'}
                   </p>
                   <div className="flex flex-col sm:flex-row gap-2">
-                    {tx.authorizationUrl && (
+                    {tx.authorizationUrl && isSafeExternalUrl(tx.authorizationUrl) && (
                       <a
                         href={tx.authorizationUrl}
                         className="mw-press inline-flex items-center justify-center gap-2 px-4 py-2 min-h-[38px] rounded-[8px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-[13px] font-semibold flex-1"

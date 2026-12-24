@@ -12,9 +12,10 @@ import {
   postIdempotentLedgerEntries,
   recommendTeamEnsemble,
   simulateMultiAgentCost,
+  verifyLedgerBalance,
 } from '../domain/engine';
 import type { AgentProtocol, CapabilityClaimStatus, ExecutionEvent, TaskStatus } from '../domain/types';
-import { loadState, resetStateToSeed, saveState } from './store';
+import { loadState, mirrorAgentGlobally, resetStateToSeed, saveState } from './store';
 import { dispatchEmail, recipientsFor } from './email';
 import { consumeVerificationRun, QuotaExceededError } from './billingRoutes';
 import { hashApiKey } from './apiAuth';
@@ -25,11 +26,33 @@ import { getAppUrl } from './email';
 
 interface RouteHelpers {
   broadcastEvent: (event: ExecutionEvent | { type: string; summary: string; timestamp: string }) => void;
-  isSafeHttpsUrl: (raw: string) => boolean;
+  isSafeHttpsUrl: (raw: string) => Promise<boolean>;
   sendError: (res: Response, status: number, error: string, code: string) => void;
 }
 
 const ALL_PROTOCOLS: AgentProtocol[] = ['A2A/1.0', 'MCP/2025-03', 'HTTPS-JSON', 'WEBHOOK-SIGNED'];
+
+const WORKSPACE_STATUS_TRANSITIONS: Record<string, string[]> = {
+  active: ['paused', 'in_verification'],
+  paused: ['active'],
+  in_verification: ['paused'],
+  awaiting_approval: ['active', 'paused', 'in_verification'],
+  completed: [],
+};
+
+const DELEGATION_TRANSITIONS: Record<string, string[]> = {
+  active: ['completed', 'cancelled', 'rejected'],
+  completed: [],
+  cancelled: [],
+  rejected: [],
+};
+
+const MILESTONE_TRANSITIONS: Record<string, string[]> = {
+  pending: ['in_progress'],
+  in_progress: ['verified'],
+  verified: ['paid'],
+  paid: [],
+};
 
 export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
   const { broadcastEvent, isSafeHttpsUrl, sendError } = helpers;
@@ -57,6 +80,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     }
   };
 
+  // Audit attribution must come from the authenticated caller, never from the
+  // request body or a hardcoded console persona.
+  const sessionActor = (req: any): string => {
+    const a = req.auth;
+    if (!a) return 'System';
+    if (a.authType === 'apiKey') return `API Key ${a.apiKeyId || a.apiKeyName || 'unknown'}`;
+    if (a.email) return a.email;
+    if (a.user && (a.user.email || a.user.name)) return a.user.email || a.user.name;
+    return a.role || 'System';
+  };
+
   // ========== 1. Discovery & Personalization ==========
 
   app.post('/api/v1/agents/:id/bookmark', (req, res) => {
@@ -69,6 +103,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       state.bookmarkedAgentIds.splice(idx, 1);
     } else {
       state.bookmarkedAgentIds.unshift(agent.id);
+      if (state.bookmarkedAgentIds.length > 100) state.bookmarkedAgentIds = state.bookmarkedAgentIds.slice(0, 100);
       bookmarked = true;
     }
     saveState(state);
@@ -97,6 +132,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       createdAt: new Date().toISOString(),
     };
     state.savedSearches.unshift(entry);
+    if (state.savedSearches.length > 100) state.savedSearches = state.savedSearches.slice(0, 100);
     saveState(state);
     res.status(201).json(entry);
   });
@@ -111,7 +147,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
   app.post('/api/v1/agents/:id/note', (req, res) => {
     const schema = z.object({
       text: z.string().trim().min(2).max(500),
-      author: z.string().trim().min(1).max(80).default('Claire Bennett'),
+      author: z.string().trim().min(1).max(80).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Note text is required.', 'VALIDATION_ERROR');
@@ -121,17 +157,25 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const note = {
       id: `note-${crypto.randomBytes(3).toString('hex')}`,
       agentId: agent.id,
-      author: parsed.data.author,
+      author: parsed.data.author ?? sessionActor(req),
       text: parsed.data.text,
       createdAt: new Date().toISOString(),
     };
     state.agentNotes.unshift(note);
+    if (state.agentNotes.length > 100) state.agentNotes = state.agentNotes.slice(0, 100);
     saveState(state);
     res.status(201).json(note);
   });
 
   app.delete('/api/v1/agents/:id/notes/:noteId', (req, res) => {
     const state = loadState();
+    const agent = state.agents.find((a) => a.id === req.params.id);
+    if (!agent) return sendError(res, 404, 'Agent not found.', 'NOT_FOUND');
+    const note = state.agentNotes.find((n) => n.id === req.params.noteId);
+    if (!note) return sendError(res, 404, 'Note not found.', 'NOT_FOUND');
+    if (note.agentId !== req.params.id) {
+      return sendError(res, 404, 'Note not found on this agent.', 'NOT_FOUND');
+    }
     state.agentNotes = state.agentNotes.filter((n) => n.id !== req.params.noteId);
     saveState(state);
     res.json({ ok: true });
@@ -141,7 +185,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const agent = state.agents.find((a) => a.id === req.params.id);
     if (!agent) return sendError(res, 404, 'Agent not found.', 'NOT_FOUND');
-    if (!isSafeHttpsUrl(agent.endpointUrl)) {
+    if (!(await isSafeHttpsUrl(agent.endpointUrl))) {
       return sendError(res, 400, 'Endpoint URL failed safety policy (no loopback/private addresses).', 'SSRF_BLOCKED');
     }
     // Real transport probe: discovers A2A agent card and/or MCP tool list.
@@ -180,11 +224,15 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const agent = state.agents.find((a) => a.id === req.params.id);
     if (!agent) return sendError(res, 404, 'Agent not found.', 'NOT_FOUND');
     agent.availability = parsed.data.availability;
-    logAudit('Operator Console', 'agent.availability_changed', agent.id, `${agent.name} set to ${agent.availability}.`);
+    mirrorAgentGlobally(agent.id, (a) => {
+      a.availability = parsed.data.availability;
+    });
+    logAudit(sessionActor(req), 'agent.availability_changed', agent.id, `${agent.name} set to ${agent.availability}.`);
     await dispatchEmail(state, {
       eventType: 'agent.availability_changed',
       to: Array.from(new Set([...recipientsFor(state, 'owner'), ...recipientsFor(state, 'operator', agent)])),
-      resourceId: `${agent.id}:${agent.availability}:${Date.now()}`,
+      resourceId: `${agent.id}:${agent.availability}`,
+      idempotencyKey: `agent:${agent.id}:availability:${agent.availability}`,
       data: { agentName: agent.name, agentId: agent.id, availability: agent.availability },
     });
     saveState(state);
@@ -194,29 +242,32 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
   app.post('/api/v1/agents/:id/endorse', async (req, res) => {
     const schema = z.object({
       skill: z.string().trim().min(2).max(80),
-      endorsedBy: z.string().trim().min(2).max(80).default('Claire Bennett'),
+      endorsedBy: z.string().trim().min(2).max(80).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Skill name is required.', 'VALIDATION_ERROR');
     const state = loadState();
     const agent = state.agents.find((a) => a.id === req.params.id);
     if (!agent) return sendError(res, 404, 'Agent not found.', 'NOT_FOUND');
+    const endorser = parsed.data.endorsedBy ?? sessionActor(req);
     const duplicate = state.agentEndorsements.find(
-      (e) => e.agentId === agent.id && e.skill.toLowerCase() === parsed.data.skill.toLowerCase() && e.endorsedBy === parsed.data.endorsedBy
+      (e) => e.agentId === agent.id && e.skill.toLowerCase() === parsed.data.skill.toLowerCase() && e.endorsedBy === endorser
     );
     if (duplicate) return res.json(duplicate);
     const endorsement = {
       id: `end-${crypto.randomBytes(3).toString('hex')}`,
       agentId: agent.id,
       skill: parsed.data.skill,
-      endorsedBy: parsed.data.endorsedBy,
+      endorsedBy: endorser,
       createdAt: new Date().toISOString(),
     };
     state.agentEndorsements.unshift(endorsement);
+    if (state.agentEndorsements.length > 100) state.agentEndorsements = state.agentEndorsements.slice(0, 100);
     await dispatchEmail(state, {
       eventType: 'agent.endorsed',
       to: recipientsFor(state, 'owner'),
       resourceId: endorsement.id,
+      idempotencyKey: `agent:${agent.id}:endorse:${endorsement.skill.toLowerCase()}:${endorser}`,
       data: { skill: endorsement.skill, agentName: agent.name, agentId: agent.id, endorsedBy: endorsement.endorsedBy },
     });
     saveState(state);
@@ -239,11 +290,13 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (!agent) return sendError(res, 404, 'Agent not found.', 'NOT_FOUND');
     const pkg = { id: `pkg-${crypto.randomBytes(3).toString('hex')}`, ...parsed.data };
     agent.packages.push(pkg);
-    logAudit('Operator Console', 'agent.package_created', agent.id, `Published package "${pkg.name}" at $${pkg.amountUsd}.`);
+    if (agent.packages.length > 50) agent.packages = agent.packages.slice(0, 50);
+    logAudit(sessionActor(req), 'agent.package_created', agent.id, `Published package "${pkg.name}" at $${pkg.amountUsd}.`);
     await dispatchEmail(state, {
       eventType: 'agent.package_created',
       to: recipientsFor(state, 'owner'),
       resourceId: pkg.id,
+      idempotencyKey: `agent:${agent.id}:package:${pkg.name}`,
       data: {
         packageName: pkg.name,
         agentName: agent.name,
@@ -287,11 +340,13 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       evidenceSummary: parsed.data.evidenceSummary,
     };
     agent.capabilities.push(cap);
-    logAudit('Operator Console', 'agent.capability_claimed', agent.id, `Claimed skill "${cap.skill}" (awaiting eval).`);
+    if (agent.capabilities.length > 100) agent.capabilities = agent.capabilities.slice(0, 100);
+    logAudit(sessionActor(req), 'agent.capability_claimed', agent.id, `Claimed skill "${cap.skill}" (awaiting eval).`);
     await dispatchEmail(state, {
       eventType: 'agent.capability_claimed',
       to: recipientsFor(state, 'owner'),
       resourceId: `${agent.id}:${cap.skill}`,
+      idempotencyKey: `agent:${agent.id}:capability:${cap.skill.toLowerCase()}`,
       data: { skill: cap.skill, agentName: agent.name, agentId: agent.id },
     });
     saveState(state);
@@ -315,11 +370,13 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       isDemoSeed: false,
     };
     state.tasks.unshift(copy);
-    logAudit('Claire Bennett', 'task.duplicated', copy.id, `Duplicated from ${src.id}.`);
+    if (state.tasks.length > 500) state.tasks = state.tasks.slice(0, 500);
+    logAudit(sessionActor(req), 'task.duplicated', copy.id, `Duplicated from ${src.id}.`);
     await dispatchEmail(state, {
       eventType: 'task.duplicated',
       to: recipientsFor(state, 'owner'),
       resourceId: copy.id,
+      idempotencyKey: `task:${src.id}:duplicate`,
       data: { title: copy.title, taskId: copy.id, sourceTaskId: src.id },
     });
     saveState(state);
@@ -336,13 +393,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (task.status !== parsed.data.status && !canTransitionTaskStatus(task.status, parsed.data.status)) {
       return sendError(res, 409, `Transition from "${task.status}" to "${parsed.data.status}" is not allowed.`, 'INVALID_TRANSITION');
     }
+    if (task.status === parsed.data.status) {
+      return res.json({ task, unchanged: true });
+    }
     const prev = task.status;
     task.status = parsed.data.status;
-    logAudit('Claire Bennett', 'task.status_changed', task.id, `${prev} -> ${task.status}`);
+    logAudit(sessionActor(req), 'task.status_changed', task.id, `${prev} -> ${task.status}`);
     await dispatchEmail(state, {
       eventType: 'task.status_changed',
       to: recipientsFor(state, 'owner'),
       resourceId: `${task.id}:${task.status}`,
+      idempotencyKey: `task:${task.id}:status:${prev}->${task.status}`,
       data: { title: task.title, taskId: task.id, status: task.status, previousStatus: prev },
     });
     saveState(state);
@@ -359,7 +420,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     }
     state.tasks = state.tasks.filter((t) => t.id !== task.id);
     state.proposals = state.proposals.filter((p) => p.taskId !== task.id);
-    logAudit('Claire Bennett', 'task.deleted', task.id, `Deleted ${task.title}.`);
+    logAudit(sessionActor(req), 'task.deleted', task.id, `Deleted ${task.title}.`);
     await dispatchEmail(state, {
       eventType: 'task.cancelled',
       to: recipientsFor(state, 'owner'),
@@ -375,7 +436,11 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const task = state.tasks.find((t) => t.id === req.params.id);
     if (!task) return sendError(res, 404, 'Task not found.', 'NOT_FOUND');
-    const maxMembers = Math.max(2, Math.min(5, Number(req.body?.maxMembers || 3)));
+    const rawMaxMembers = req.body?.maxMembers === undefined ? 3 : Number(req.body?.maxMembers);
+    if (!Number.isFinite(rawMaxMembers)) {
+      return sendError(res, 400, 'maxMembers must be a number between 2 and 5.', 'VALIDATION_ERROR');
+    }
+    const maxMembers = Math.max(2, Math.min(5, rawMaxMembers));
     const rec = recommendTeamEnsemble(state.agents, task, maxMembers);
     res.json(rec);
   });
@@ -394,6 +459,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       list.splice(idx, 1);
     } else {
       list.push(parsed.data.agentId);
+      if (list.length > 50) list.splice(0, list.length - 50);
       shortlisted = true;
     }
     state.shortlistedAgentIdsByTask[task.id] = list;
@@ -406,15 +472,19 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const prop = state.proposals.find((p) => p.id === req.params.id);
     if (!prop) return sendError(res, 404, 'Proposal not found.', 'NOT_FOUND');
     if (prop.status === 'accepted') return sendError(res, 409, 'Accepted proposals cannot be withdrawn.', 'CONFLICT');
-    if (prop.status === 'withdrawn') return res.json(prop);
+    if (prop.status === 'withdrawn') return res.json({ ...prop, unchanged: true });
+    if (prop.status === 'rejected') {
+      return sendError(res, 409, 'Rejected proposals are closed and cannot be withdrawn.', 'INVALID_TRANSITION');
+    }
     prop.status = 'withdrawn';
-    logAudit(prop.operatorName, 'proposal.withdrawn', prop.id, `Withdrew quote on task ${prop.taskId}.`);
+    logAudit(sessionActor(req), 'proposal.withdrawn', prop.id, `Withdrew quote on task ${prop.taskId}.`);
     const task = state.tasks.find((t) => t.id === prop.taskId);
     const agent = state.agents.find((a) => a.id === prop.agentId);
     await dispatchEmail(state, {
       eventType: 'proposal.withdrawn',
       to: Array.from(new Set([...recipientsFor(state, 'owner'), ...(agent ? recipientsFor(state, 'operator', agent) : [])])),
       resourceId: prop.id,
+      idempotencyKey: `proposal:${prop.id}:withdrawn`,
       data: {
         agentName: prop.agentName,
         taskTitle: task?.title || prop.taskId,
@@ -428,7 +498,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
   app.post('/api/v1/proposals/:id/comments', async (req, res) => {
     const schema = z.object({
       body: z.string().trim().min(2).max(500),
-      author: z.string().trim().min(1).max(80).default('Claire Bennett'),
+      author: z.string().trim().min(1).max(80).optional(),
       role: z.string().trim().min(1).max(40).default('Buyer'),
     });
     const parsed = schema.safeParse(req.body);
@@ -436,20 +506,25 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const prop = state.proposals.find((p) => p.id === req.params.id);
     if (!prop) return sendError(res, 404, 'Proposal not found.', 'NOT_FOUND');
+    if (prop.status !== 'pending' && prop.status !== 'countered') {
+      return sendError(res, 409, `Proposal is ${prop.status}; comments are closed.`, 'PROPOSAL_FROZEN');
+    }
     const comment = {
       id: `pc-${crypto.randomBytes(3).toString('hex')}`,
       proposalId: prop.id,
-      author: parsed.data.author,
+      author: parsed.data.author ?? sessionActor(req),
       role: parsed.data.role,
       body: parsed.data.body,
       createdAt: new Date().toISOString(),
     };
     state.proposalComments.push(comment);
+    if (state.proposalComments.length > 200) state.proposalComments = state.proposalComments.slice(-200);
     const task = state.tasks.find((t) => t.id === prop.taskId);
     await dispatchEmail(state, {
       eventType: 'proposal.comment_added',
       to: recipientsFor(state, 'owner'),
       resourceId: comment.id,
+      idempotencyKey: `proposal:${prop.id}:comment:${crypto.createHash('sha256').update(comment.body).digest('hex').slice(0, 12)}`,
       data: {
         author: comment.author,
         role: comment.role,
@@ -479,12 +554,15 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (ms.status === parsed.data.status) {
       return res.json({ contract, milestone: ms, ledgerResult: { inserted: 0, skippedDuplicates: 0 }, unchanged: true });
     }
-    if (ms.status === 'paid' && parsed.data.status !== 'paid') {
-      return sendError(res, 409, 'A paid milestone cannot move backwards.', 'INVALID_TRANSITION');
+    if (!MILESTONE_TRANSITIONS[ms.status].includes(parsed.data.status)) {
+      return sendError(res, 409, `Transition from "${ms.status}" to "${parsed.data.status}" is not allowed; milestone payout requires pending -> in_progress -> verified -> paid sequencing.`, 'INVALID_TRANSITION');
     }
     const now = new Date().toISOString();
     const wasPaid = ms.status === 'paid';
     const previousStatus = ms.status;
+    if (parsed.data.status === 'paid' && (!Number.isFinite(ms.amountUsd) || ms.amountUsd <= 0)) {
+      return sendError(res, 400, 'Milestone amount must be a positive amount in cents to be paid.', 'INVALID_MILESTONE_AMOUNT');
+    }
     ms.status = parsed.data.status;
     let ledgerResult = { inserted: 0, skippedDuplicates: 0 };
 
@@ -497,59 +575,82 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const jurisdiction = agent?.operatorCountry || state.organization.defaultResidency || 'EU';
 
     if (ms.status === 'paid' && !wasPaid) {
-      const entries = buildMilestoneLedgerEntries(contract, ms.id, ms.title, ms.amountUsd, providerName, jurisdiction, now);
-      const posted = postIdempotentLedgerEntries(state.ledger, entries);
-      state.ledger = posted.ledger;
-      ledgerResult = { inserted: posted.inserted, skippedDuplicates: posted.skippedDuplicates };
-      if (posted.inserted > 0) {
-        const previousSpent = state.organization.spentThisMonthUsd;
-        state.organization.spentThisMonthUsd = Math.round((previousSpent + ms.amountUsd) * 100) / 100;
-        await evaluateSpendAlerts(state, previousSpent, state.organization.spentThisMonthUsd);
+      try {
+        const entries = buildMilestoneLedgerEntries(contract, ms.id, ms.title, ms.amountUsd, providerName, jurisdiction, now);
+        const balance = verifyLedgerBalance(entries);
+        if (!balance.balanced) {
+          ms.status = previousStatus;
+          return sendError(res, 500, 'Milestone payout failed conservation check; status reverted.', 'LEDGER_UNBALANCED');
+        }
+        const posted = postIdempotentLedgerEntries(state.ledger, entries);
+        state.ledger = posted.ledger;
+        ledgerResult = { inserted: posted.inserted, skippedDuplicates: posted.skippedDuplicates };
+        if (posted.inserted > 0) {
+          const previousSpent = state.organization.spentThisMonthUsd;
+          state.organization.spentThisMonthUsd = Math.round((previousSpent + ms.amountUsd) * 100) / 100;
+          await evaluateSpendAlerts(state, previousSpent, state.organization.spentThisMonthUsd);
+        }
+      } catch {
+        ms.status = previousStatus;
+        const msPrefix = `milestone:${contract.id}:${ms.id}:`;
+        if (state.ledger.some((e) => typeof e.idempotencyKey === 'string' && e.idempotencyKey.startsWith(msPrefix))) {
+          state.ledger = state.ledger.filter((e) => !(typeof e.idempotencyKey === 'string' && e.idempotencyKey.startsWith(msPrefix)));
+          state.organization.spentThisMonthUsd = Math.max(0, Math.round((state.organization.spentThisMonthUsd - ms.amountUsd) * 100) / 100);
+        }
+        return sendError(res, 500, 'Milestone payout could not be posted; status reverted.', 'LEDGER_POST_FAILED');
       }
     }
 
     contract.changeHistory.push({
       id: `ch-${crypto.randomBytes(3).toString('hex')}`,
       summary: `Milestone "${ms.title}" updated to ${ms.status} ($${ms.amountUsd.toLocaleString()}).`,
-      actor: 'Claire Bennett',
+      actor: sessionActor(req),
       timestamp: now,
     });
+    if (contract.changeHistory.length > 200) contract.changeHistory = contract.changeHistory.slice(0, 200);
 
     if (contract.milestones.length > 0 && contract.milestones.every((m) => m.status === 'paid') && contract.status !== 'settled') {
-      contract.status = 'settled';
-      contract.settledAt = now;
-      const task = state.tasks.find((t) => t.id === contract.taskId);
-      const ws = state.workspaces.find((w) => w.contractId === contract.id);
-      if (ws) {
-        ws.status = 'completed';
-        ws.nodes.forEach((n) => (n.status = 'completed'));
-      }
-      if (task) {
-        if (task.status === 'in_execution') task.status = 'in_verification';
-        if (canTransitionTaskStatus(task.status, 'completed')) task.status = 'completed';
-      }
-      if (agent) {
-        agent.completedAssignments += 1;
-        agent.activeTasks = Math.max(0, agent.activeTasks - 1);
-        agent.reputationScore = Math.min(5, Math.round((agent.reputationScore + 0.04) * 100) / 100);
-        state.reputationEvents.unshift({
-          id: `rep-${crypto.randomBytes(3).toString('hex')}`,
-          agentId: agent.id,
-          sourceType: 'contract_completion',
-          sourceId: contract.id,
-          delta: 0.04,
-          reason: `All milestones verified and paid for "${task?.title || contract.id}".`,
-          timestamp: now,
-        });
+      // Settlement is a legal contract transition: it requires an accepted,
+      // in-execution contract and lets the verification stage run instead of
+      // force-transitioning blocked states.
+      if (contract.status === 'active') {
+        const task = state.tasks.find((t) => t.id === contract.taskId);
+        const ws = state.workspaces.find((w) => w.contractId === contract.id);
+        const taskBefore = task?.status;
+        contract.status = 'settled';
+        contract.settledAt = now;
+        if (ws && (ws.status === 'active' || ws.status === 'in_verification')) {
+          ws.status = 'completed';
+          ws.nodes.forEach((n) => {
+            if (n.status === 'idle' || n.status === 'working') n.status = 'completed';
+          });
+        }
+        if (task && task.status === 'in_execution') task.status = 'in_verification';
+        const assignmentExecuting = taskBefore === 'in_execution' || taskBefore === 'in_verification';
+        if (agent && assignmentExecuting) {
+          agent.completedAssignments += 1;
+          agent.activeTasks = Math.max(0, agent.activeTasks - 1);
+          agent.reputationScore = Math.min(5, Math.round((agent.reputationScore + 0.04) * 100) / 100);
+          state.reputationEvents.unshift({
+            id: `rep-${crypto.randomBytes(3).toString('hex')}`,
+            agentId: agent.id,
+            sourceType: 'contract_completion',
+            sourceId: contract.id,
+            delta: 0.04,
+            reason: `All milestones verified and paid for "${task?.title || contract.id}".`,
+            timestamp: now,
+          });
+          if (state.reputationEvents.length > 200) state.reputationEvents = state.reputationEvents.slice(0, 200);
+        }
       }
     }
 
-    logAudit('Claire Bennett', `milestone.${ms.status}`, `${contract.id}:${ms.id}`, `Milestone "${ms.title}" ${previousStatus} -> ${ms.status} (${providerName}).`);
+    logAudit(sessionActor(req), `milestone.${ms.status}`, `${contract.id}:${ms.id}`, `Milestone "${ms.title}" ${previousStatus} -> ${ms.status} (${providerName}).`);
     await dispatchEmail(state, {
       eventType: 'milestone.updated',
       to: recipientsFor(state, 'billing'),
       resourceId: `${contract.id}:${ms.id}`,
-      idempotencyKey: `milestone:${contract.id}:${ms.id}:${previousStatus}->${ms.status}:${now}`,
+      idempotencyKey: `milestone:${contract.id}:${ms.id}:${previousStatus}->${ms.status}`,
       data: {
         status: ms.status.replace('_', ' '),
         milestoneTitle: ms.title,
@@ -583,29 +684,43 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const contract = state.contracts.find((c) => c.id === req.params.id);
     if (!contract) return sendError(res, 404, 'Contract not found.', 'NOT_FOUND');
-    if (['settled', 'cancelled', 'refunded'].includes(contract.status)) {
-      return sendError(res, 409, 'Closed contracts cannot be amended.', 'CONFLICT');
+    if (['settled', 'cancelled', 'refunded', 'disputed'].includes(contract.status)) {
+      return sendError(res, 409, 'Closed or disputed contracts cannot be amended.', 'CONFLICT');
     }
-    const nextAmount = Math.max(100, Math.round(contract.agreedAmountUsd + parsed.data.deltaAmountUsd));
+    const amendEventHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([parsed.data.deltaAmountUsd, parsed.data.summary, parsed.data.addMilestoneTitle || null]))
+      .digest('hex')
+      .slice(0, 16);
+    const deltaCents = Math.round(parsed.data.deltaAmountUsd * 100);
+    const nextAmount = Math.round((contract.agreedAmountUsd * 100 + deltaCents)) / 100;
+    if (!Number.isFinite(nextAmount) || nextAmount < 0) {
+      return sendError(res, 400, 'Amendment would leave the contract total negative.', 'INVALID_AMOUNT');
+    }
     const fees = calculateFeeBreakdown(nextAmount, contract.platformFeeRate);
     contract.agreedAmountUsd = nextAmount;
     contract.platformFeeUsd = fees.platformFeeUsd;
     contract.operatorPayoutUsd = fees.operatorPayoutUsd;
-    if (parsed.data.addMilestoneTitle && parsed.data.deltaAmountUsd > 0) {
+    if (parsed.data.addMilestoneTitle) {
+      if (!Number.isFinite(deltaCents) || deltaCents <= 0) {
+        return sendError(res, 400, 'Adding a milestone requires a positive delta amount.', 'INVALID_MILESTONE_AMOUNT');
+      }
       contract.milestones.push({
         id: `ms-${crypto.randomBytes(2).toString('hex')}`,
         title: parsed.data.addMilestoneTitle,
-        amountUsd: Math.round(parsed.data.deltaAmountUsd),
+        amountUsd: deltaCents / 100,
         status: 'pending',
       });
+      if (contract.milestones.length > 200) contract.milestones = contract.milestones.slice(0, 200);
     }
     contract.changeHistory.push({
       id: `ch-${crypto.randomBytes(3).toString('hex')}`,
       summary: `Change order (${parsed.data.deltaAmountUsd >= 0 ? '+' : ''}$${Math.round(parsed.data.deltaAmountUsd)}): ${parsed.data.summary}`,
-      actor: 'Claire Bennett',
+      actor: sessionActor(req),
       timestamp: new Date().toISOString(),
     });
-    logAudit('Claire Bennett', 'contract.amended', contract.id, `Revised contract total to $${nextAmount.toLocaleString()}.`);
+    if (contract.changeHistory.length > 200) contract.changeHistory = contract.changeHistory.slice(0, 200);
+    logAudit(sessionActor(req), 'contract.amended', contract.id, `Revised contract total to $${nextAmount.toLocaleString()}.`);
     const agent = state.agents.find((a) => a.id === contract.agentId);
     const amendDetails = [
       { label: 'Contract', value: contract.id },
@@ -619,7 +734,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       eventType: 'contract.amended',
       to: recipientsFor(state, 'billing'),
       resourceId: contract.id,
-      idempotencyKey: `contract:${contract.id}:amend:${contract.changeHistory.length}`,
+      idempotencyKey: `contract:${contract.id}:amend:${amendEventHash}`,
       data: { contractId: contract.id, summary: parsed.data.summary, newTotal: nextAmount.toLocaleString() },
       details: amendDetails,
     });
@@ -628,7 +743,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
         eventType: 'contract.amended',
         to: recipientsFor(state, 'operator', agent),
         resourceId: contract.id,
-        idempotencyKey: `contract:${contract.id}:amend:${contract.changeHistory.length}:operator`,
+        idempotencyKey: `contract:${contract.id}:amend:${amendEventHash}:operator`,
         data: { contractId: contract.id, summary: parsed.data.summary, newTotal: nextAmount.toLocaleString() },
         details: amendDetails,
       });
@@ -646,21 +761,26 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const contract = state.contracts.find((c) => c.id === req.params.id);
     if (!contract) return sendError(res, 404, 'Contract not found.', 'NOT_FOUND');
-    if (['settled', 'cancelled', 'refunded'].includes(contract.status)) {
-      return sendError(res, 409, 'Contract is already closed.', 'CONFLICT');
+    if (['settled', 'cancelled', 'refunded', 'disputed'].includes(contract.status)) {
+      return sendError(res, 409, 'Contract is already closed or disputed; resolve the dispute first.', 'CONFLICT');
     }
     const alreadyPaid = contract.milestones
       .filter((m) => m.status === 'paid')
       .reduce((sum, m) => sum + m.amountUsd, 0);
-    const refundAmount = Math.max(0, Math.round((contract.agreedAmountUsd - alreadyPaid) * 100) / 100);
+    // Cent-exact escrow refund: never round a sub-cent remainder away silently.
+    const rawRefundUsd = Math.max(0, contract.agreedAmountUsd - alreadyPaid);
+    const refundCents = Math.floor(rawRefundUsd * 100 + 1e-9);
+    const refundAmount = refundCents / 100;
+    const unrefundedRemainderUsd = Math.round((rawRefundUsd - refundAmount) * 10000) / 10000;
     const now = new Date().toISOString();
-    contract.status = refundAmount > 0 ? 'refunded' : 'cancelled';
+    contract.status = refundCents > 0 ? 'refunded' : 'cancelled';
     contract.changeHistory.push({
       id: `ch-${crypto.randomBytes(3).toString('hex')}`,
       summary: `Contract cancelled (${refundAmount > 0 ? `refund $${refundAmount.toLocaleString()}` : 'no remaining escrow'}): ${reason}`,
-      actor: 'Claire Bennett',
+      actor: sessionActor(req),
       timestamp: now,
     });
+    if (contract.changeHistory.length > 200) contract.changeHistory = contract.changeHistory.slice(0, 200);
     if (refundAmount > 0) {
       const refundEntries = buildRefundLedgerEntries(contract, refundAmount, 'Enterprise Wire Invoice', state.organization.defaultResidency || 'EU', reason, now);
       const posted = postIdempotentLedgerEntries(state.ledger, refundEntries);
@@ -675,13 +795,14 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
         id: `evt-${crypto.randomBytes(3).toString('hex')}`,
         workspaceId: ws.id,
         type: 'safeguard_triggered',
-        actor: 'Contract Desk',
+        actor: sessionActor(req),
         summary: `Contract ${contract.id} cancelled: ${reason}`,
         severity: 'warning',
         timestamp: now,
       });
+      if (ws.events.length > 200) ws.events = ws.events.slice(0, 200);
     }
-    logAudit('Claire Bennett', 'contract.cancelled', contract.id, `Refunded $${refundAmount.toLocaleString()}.`, 'flagged');
+    logAudit(sessionActor(req), 'contract.cancelled', contract.id, `Refunded $${refundAmount.toLocaleString()}.`, 'flagged');
     const cancelDetails = [
       { label: 'Contract', value: contract.id },
       { label: 'Reason', value: reason },
@@ -714,7 +835,11 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       });
     }
     saveState(state);
-    res.json({ contract, refundAmountUsd: refundAmount });
+    res.json({
+      contract,
+      refundAmountUsd: refundAmount,
+      ...(unrefundedRemainderUsd > 0 ? { unrefundedRemainderUsd, escrowHeld: true } : {}),
+    });
   });
 
   app.get('/api/v1/contracts/:id/invoice', (req, res) => {
@@ -722,7 +847,11 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const contract = state.contracts.find((c) => c.id === req.params.id);
     if (!contract) return sendError(res, 404, 'Contract not found.', 'NOT_FOUND');
     const task = state.tasks.find((t) => t.id === contract.taskId);
-    const taxRate = Math.max(0, Math.min(35, Number(req.query.taxRate || 0)));
+    const rawTaxRate = req.query.taxRate === undefined || req.query.taxRate === '' ? 0 : Number(req.query.taxRate);
+    if (!Number.isFinite(rawTaxRate)) {
+      return sendError(res, 400, 'taxRate must be a number between 0 and 35.', 'VALIDATION_ERROR');
+    }
+    const taxRate = Math.max(0, Math.min(35, rawTaxRate));
     const invoice = computeInvoiceLines(contract, task?.title || contract.scopeSnapshot, state.organization.name, taxRate);
     res.json(invoice);
   });
@@ -732,7 +861,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
   app.post('/api/v1/workspaces/:id/messages', async (req, res) => {
     const schema = z.object({
       body: z.string().trim().min(1).max(600),
-      author: z.string().trim().min(1).max(80).default('Claire Bennett'),
+      author: z.string().trim().min(1).max(80).optional(),
       role: z.enum(['buyer', 'operator', 'supervisor', 'system']).default('supervisor'),
     });
     const parsed = schema.safeParse(req.body);
@@ -743,21 +872,23 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const msg = {
       id: `wsm-${crypto.randomBytes(3).toString('hex')}`,
       workspaceId: ws.id,
-      author: parsed.data.author,
+      author: parsed.data.author ?? sessionActor(req),
       role: parsed.data.role,
       body: parsed.data.body,
       timestamp: new Date().toISOString(),
     };
     state.workspaceMessages.push(msg);
+    if (state.workspaceMessages.length > 500) state.workspaceMessages = state.workspaceMessages.slice(-500);
     ws.events.unshift({
       id: `ev-${crypto.randomBytes(3).toString('hex')}`,
       workspaceId: ws.id,
       type: 'message',
-      actor: msg.author,
+      actor: sessionActor(req),
       summary: msg.body.slice(0, 120),
       severity: 'info',
       timestamp: msg.timestamp,
     });
+    if (ws.events.length > 200) ws.events = ws.events.slice(0, 200);
     await dispatchEmail(state, {
       eventType: 'workspace.message',
       to: recipientsFor(state, 'supervisor'),
@@ -785,28 +916,40 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (!ws) return sendError(res, 404, 'Workspace not found.', 'NOT_FOUND');
     const del = ws.delegations.find((d) => d.id === req.params.delId);
     if (!del) return sendError(res, 404, 'Delegation not found.', 'NOT_FOUND');
+    if (ws.status !== 'active' && ws.status !== 'awaiting_approval' && ws.status !== 'in_verification') {
+      return sendError(res, 409, `Workspace is ${ws.status}; delegations are frozen.`, 'WORKSPACE_FROZEN');
+    }
+    if (del.status === parsed.data.status) {
+      return res.json({ ...del, unchanged: true });
+    }
+    if (!DELEGATION_TRANSITIONS[del.status].includes(parsed.data.status)) {
+      return sendError(res, 409, `Transition from "${del.status}" to "${parsed.data.status}" is not allowed.`, 'INVALID_TRANSITION');
+    }
+    const prevDelStatus = del.status;
     del.status = parsed.data.status;
     if (del.status === 'completed') {
-      del.spentUsd = Math.max(del.spentUsd, Math.round(del.budgetCapUsd * 0.85));
       const targetNode = ws.nodes.find((n) => n.id === del.toNodeId);
-      if (targetNode) targetNode.status = 'completed';
+      if (targetNode && (targetNode.status === 'idle' || targetNode.status === 'working')) {
+        targetNode.status = 'completed';
+      }
     }
     const delNow = new Date().toISOString();
     ws.events.unshift({
       id: `ev-${crypto.randomBytes(3).toString('hex')}`,
       workspaceId: ws.id,
       type: 'delegation_created',
-      actor: 'Supervisor Console',
+      actor: sessionActor(req),
       summary: `Delegation ${del.id} marked ${del.status}.`,
       severity: del.status === 'completed' ? 'success' : 'warning',
       timestamp: delNow,
     });
-    logAudit('Supervisor Console', `delegation.${del.status}`, del.id, `Delegation ${del.id} in ${ws.title} marked ${del.status}.`);
+    if (ws.events.length > 200) ws.events = ws.events.slice(0, 200);
+    logAudit(sessionActor(req), `delegation.${del.status}`, del.id, `Delegation ${del.id} in ${ws.title} marked ${del.status}.`);
     await dispatchEmail(state, {
       eventType: 'delegation.updated',
       to: recipientsFor(state, 'supervisor'),
       resourceId: del.id,
-      idempotencyKey: `delegation:${del.id}:${del.status}:${delNow}`,
+      idempotencyKey: `delegation:${del.id}:${prevDelStatus}->${del.status}`,
       data: { delegationId: del.id, status: del.status, workspaceId: ws.id, workspaceTitle: ws.title },
     });
     saveState(state);
@@ -820,23 +963,35 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const ws = state.workspaces.find((w) => w.id === req.params.id);
     if (!ws) return sendError(res, 404, 'Workspace not found.', 'NOT_FOUND');
+    const prevStatus = ws.status;
     if (ws.status === 'completed') return sendError(res, 409, 'Completed workspaces cannot be reopened.', 'CONFLICT');
+    if (ws.status === parsed.data.status) {
+      return res.json({ ...ws, unchanged: true });
+    }
+    if (!WORKSPACE_STATUS_TRANSITIONS[ws.status].includes(parsed.data.status)) {
+      return sendError(res, 409, `Transition from "${ws.status}" to "${parsed.data.status}" is not allowed.`, 'INVALID_TRANSITION');
+    }
+    if (ws.status === 'awaiting_approval' && ws.approvals.some((a) => a.status === 'pending')) {
+      return sendError(res, 409, 'Resolve pending approval checkpoints before changing workspace status.', 'APPROVAL_PENDING');
+    }
     ws.status = parsed.data.status;
     const statusNow = new Date().toISOString();
     ws.events.unshift({
       id: `ev-${crypto.randomBytes(3).toString('hex')}`,
       workspaceId: ws.id,
       type: 'safeguard_triggered',
-      actor: 'Claire Bennett',
+      actor: sessionActor(req),
       summary: `Execution status switched to ${ws.status}.`,
       severity: ws.status === 'paused' ? 'warning' : 'info',
       timestamp: statusNow,
     });
-    logAudit('Claire Bennett', 'workspace.status_changed', ws.id, `Workspace "${ws.title}" switched to ${ws.status}.`);
+    if (ws.events.length > 200) ws.events = ws.events.slice(0, 200);
+    logAudit(sessionActor(req), 'workspace.status_changed', ws.id, `Workspace "${ws.title}" switched to ${ws.status}.`);
     await dispatchEmail(state, {
       eventType: 'workspace.status_changed',
       to: recipientsFor(state, 'supervisor'),
-      resourceId: `${ws.id}:${ws.status}:${statusNow}`,
+      resourceId: `${ws.id}:${prevStatus}->${ws.status}`,
+      idempotencyKey: `workspace:${ws.id}:status:${prevStatus}->${ws.status}`,
       data: { status: ws.status, workspaceTitle: ws.title, workspaceId: ws.id },
     });
     saveState(state);
@@ -852,13 +1007,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (!ws) return sendError(res, 404, 'Workspace not found.', 'NOT_FOUND');
     const art = ws.artifacts.find((a) => a.id === req.params.artId);
     if (!art) return sendError(res, 404, 'Artifact not found.', 'NOT_FOUND');
+    if (art.verificationStatus === parsed.data.status) {
+      return res.json({ ...art, unchanged: true });
+    }
+    const prevArtStatus = art.verificationStatus;
     art.verificationStatus = parsed.data.status;
-    logAudit('Priya Nair', `artifact.${art.verificationStatus}`, art.id, `${art.title} marked ${art.verificationStatus}.`);
+    logAudit(sessionActor(req), `artifact.${art.verificationStatus}`, art.id, `${art.title} marked ${art.verificationStatus}.`);
     await dispatchEmail(state, {
       eventType: 'artifact.status_changed',
       to: recipientsFor(state, 'supervisor'),
-      resourceId: art.id,
-      idempotencyKey: `artifact:${art.id}:${art.verificationStatus}:${Date.now()}`,
+      resourceId: `${art.id}:${prevArtStatus}->${art.verificationStatus}`,
+      idempotencyKey: `artifact:${art.id}:${prevArtStatus}->${art.verificationStatus}`,
       data: { title: art.title, status: art.verificationStatus, workspaceTitle: ws.title, workspaceId: ws.id },
     });
     saveState(state);
@@ -893,12 +1052,13 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const approval = {
       id: `apr-${crypto.randomBytes(3).toString('hex')}`,
       workspaceId: ws.id,
-      requestedBy: 'Supervisor Policy',
+      requestedBy: sessionActor(req),
       ...parsed.data,
       status: 'pending' as const,
       requestedAt: new Date().toISOString(),
     };
     ws.approvals.unshift(approval);
+    if (ws.approvals.length > 100) ws.approvals = ws.approvals.slice(0, 100);
     ws.status = 'awaiting_approval';
     state.notifications.unshift({
       id: `ntf-${crypto.randomBytes(3).toString('hex')}`,
@@ -909,7 +1069,8 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       read: false,
       timestamp: approval.requestedAt,
     });
-    logAudit('Supervisor Policy', 'approval.requested', approval.id, `Checkpoint "${approval.actionTitle}" requested in ${ws.title} ($${approval.estimatedImpactUsd}).`);
+    if (state.notifications.length > 250) state.notifications = state.notifications.slice(0, 250);
+    logAudit(sessionActor(req), 'approval.requested', approval.id, `Checkpoint "${approval.actionTitle}" requested in ${ws.title} ($${approval.estimatedImpactUsd}).`);
     await dispatchEmail(state, {
       eventType: 'approval.requested',
       to: recipientsFor(state, 'supervisor'),
@@ -975,18 +1136,24 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const prevStatus = cap.status;
     const checksTotal = 25;
     const deterministicOffset = (agent.name.length + cap.skill.length) % 3;
-    const checksPassed = Math.min(checksTotal, Math.max(20, checksTotal - (agent.verificationStatus === 'verified' ? deterministicOffset % 2 : deterministicOffset)));
+    // The sandbox benchmark can genuinely fail a capability: no pass-rate floor
+    // and no guaranteed promotion. Promotion to "tested" requires the scored
+    // threshold; "verified" still requires an independent evaluator.
+    const checksPassed = Math.max(0, Math.min(checksTotal, checksTotal - deterministicOffset * 4));
     const passRate = Math.round((checksPassed / checksTotal) * 100);
-    // Sandbox benchmark can promote a claim to "tested" only. Promotion to
-    // "verified" requires an independent evaluator or the admin verification desk.
-    const newStatus: CapabilityClaimStatus =
-      prevStatus === 'verified' ? 'verified' : passRate >= 80 ? 'tested' : 'claimed';
+    // Promotion is evidence-backed: only a scored pass promotes claimed -> tested.
+    // A failing run promotes nothing and never demotes an existing status.
+    let newStatus: CapabilityClaimStatus = prevStatus;
+    if (passRate >= 80 && prevStatus !== 'verified') newStatus = 'tested';
     const now = new Date().toISOString();
 
     cap.status = newStatus;
     cap.passRate = passRate;
-    if (newStatus === 'tested' || newStatus === 'verified') cap.verifiedAt = now;
-    cap.evaluator = 'MESHWORK Sandbox Benchmark (deterministic dry-run)';
+    if (newStatus === 'verified') cap.verifiedAt = now;
+    const sandboxEvaluator = 'MESHWORK Sandbox Benchmark (deterministic dry-run)';
+    if (!cap.evaluator || cap.evaluator === sandboxEvaluator) {
+      cap.evaluator = sandboxEvaluator;
+    }
     cap.evidenceSummary =
       newStatus === 'verified'
         ? `Previously verified. Sandbox benchmark scored ${checksPassed}/${checksTotal} (${passRate}%) on ${parsed.data.suiteName}.`
@@ -1003,13 +1170,14 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       passRate,
       previousStatus: prevStatus,
       newStatus,
-      durationMs: 1850 + deterministicOffset * 410,
+      durationMs: 0,
       evaluator: cap.evaluator,
       summary: `${cap.skill} scored ${passRate}% on sandbox benchmark (${prevStatus} → ${newStatus}). Verified status still requires independent review.`,
       timestamp: now,
       evaluationMode: 'sandbox_benchmark' as const,
     };
     state.evalRuns.unshift(run);
+    if (state.evalRuns.length > 200) state.evalRuns = state.evalRuns.slice(0, 200);
 
     if (newStatus === 'tested' && prevStatus === 'claimed') {
       agent.reputationScore = Math.min(5, Math.round((agent.reputationScore + 0.02) * 100) / 100);
@@ -1022,9 +1190,10 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
         reason: `Sandbox benchmark promoted "${cap.skill}" from claimed to tested (${passRate}%).`,
         timestamp: now,
       });
+      if (state.reputationEvents.length > 200) state.reputationEvents = state.reputationEvents.slice(0, 200);
     }
 
-    logAudit('Verification Runner', 'eval.completed', `${agent.id}:${cap.skill}`, run.summary);
+    logAudit(sessionActor(req), 'eval.completed', `${agent.id}:${cap.skill}`, run.summary);
     state.notifications.unshift({
       id: `ntf-${crypto.randomBytes(4).toString('hex')}`,
       title: 'Sandbox benchmark completed',
@@ -1034,6 +1203,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       read: false,
       timestamp: now,
     });
+    if (state.notifications.length > 250) state.notifications = state.notifications.slice(0, 250);
     await dispatchEmail(state, {
       eventType: 'verification.run_completed',
       to: recipientsFor(state, 'owner'),
@@ -1079,6 +1249,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       enabled: true,
     };
     state.spendAlerts.unshift(alert);
+    if (state.spendAlerts.length > 100) state.spendAlerts = state.spendAlerts.slice(0, 100);
     saveState(state);
     res.status(201).json(alert);
   });
@@ -1111,15 +1282,30 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const contract = state.contracts.find((c) => c.id === parsed.data.contractId);
     const provider = state.paymentProviders.find((p) => p.id === parsed.data.providerId);
     if (!contract || !provider) return sendError(res, 404, 'Contract or provider adapter not found.', 'NOT_FOUND');
+    if (['cancelled', 'refunded', 'disputed'].includes(contract.status)) {
+      return sendError(res, 409, `Contract is ${contract.status}; disbursement is frozen.`, 'CONTRACT_FROZEN');
+    }
+    if (contract.status === 'pending_acceptance') {
+      return sendError(res, 409, 'Contract has not been accepted yet; disbursement is frozen.', 'CONTRACT_NOT_ACCEPTED');
+    }
+    const alreadyPaid = contract.milestones.filter((m) => m.status === 'paid').reduce((sum, m) => sum + m.amountUsd, 0);
+    const alreadyDisbursedManual = state.ledger
+      .filter((e) => e.contractId === contract.id && typeof e.idempotencyKey === 'string' && e.idempotencyKey.startsWith(`manual_payout:${contract.id}:`))
+      .reduce((sum, e) => sum + (e.amountUsd || 0), 0);
+    const remainingEscrow = Math.round((contract.agreedAmountUsd - alreadyPaid - alreadyDisbursedManual) * 100) / 100;
+    const payoutAmount = Math.round(parsed.data.amountUsd * 100) / 100;
+    if (payoutAmount > remainingEscrow + 0.005) {
+      return sendError(res, 409, 'Payout exceeds remaining authorized funds on this contract.', 'INSUFFICIENT_ESCROW');
+    }
     const now = new Date().toISOString();
     const entry = {
       id: `LED-MAN-${crypto.randomBytes(3).toString('hex')}`,
-      idempotencyKey: `manual_payout:${contract.id}:${Date.now()}`,
+      idempotencyKey: `manual_payout:${contract.id}:${provider.id}:${Math.round(payoutAmount * 100)}`,
       contractId: contract.id,
       txType: 'payout' as const,
       debitAccount: 'liability:authorized_contract_funds',
       creditAccount: `payable:operator:${contract.operatorName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
-      amountUsd: Math.round(parsed.data.amountUsd * 100) / 100,
+      amountUsd: payoutAmount,
       currency: 'USD' as const,
       provider: provider.name,
       jurisdiction: state.organization.defaultResidency || 'EU',
@@ -1127,14 +1313,19 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       timestamp: now,
       reconciled: true,
     };
+    const balance = verifyLedgerBalance([entry]);
+    if (!balance.balanced) {
+      return sendError(res, 500, 'Ledger posting failed conservation check; disbursement refused.', 'LEDGER_UNBALANCED');
+    }
     const posted = postIdempotentLedgerEntries(state.ledger, [entry]);
     state.ledger = posted.ledger;
-    logAudit('Treasury Desk', 'payment.manual_payout', contract.id, `Disbursed $${entry.amountUsd} via ${provider.name}.`);
+    logAudit(sessionActor(req), 'payment.manual_payout', contract.id, `Disbursed $${entry.amountUsd} via ${provider.name}.`);
     const agent = state.agents.find((a) => a.id === contract.agentId);
     await dispatchEmail(state, {
       eventType: 'manual_payout.posted',
       to: Array.from(new Set([...recipientsFor(state, 'billing'), ...(agent ? recipientsFor(state, 'operator', agent) : [])])),
-      resourceId: entry.id,
+      resourceId: `${contract.id}:${entry.idempotencyKey}`,
+      idempotencyKey: `manual_payout_posted:${entry.idempotencyKey}`,
       data: {
         amount: parsed.data.amountUsd.toLocaleString(),
         provider: provider.name,
@@ -1254,11 +1445,13 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       lastActive: new Date().toISOString(),
     };
     state.organization.members.push(member);
-    logAudit('Claire Bennett', 'org.member_invited', member.email, `Assigned role ${member.role}.`);
+    if (state.organization.members.length > 100) state.organization.members = state.organization.members.slice(-100);
+    logAudit(sessionActor(req), 'org.member_invited', member.email, `Assigned role ${member.role}.`);
     await dispatchEmail(state, {
       eventType: 'org.member_invited',
       to: Array.from(new Set([...recipientsFor(state, 'owner'), member.email])),
-      resourceId: member.id,
+      resourceId: `member:invite:${member.email}`,
+      idempotencyKey: `org:member_invited:${member.email}:${member.role}`,
       data: {
         name: member.name,
         email: member.email,
@@ -1290,12 +1483,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (!mem) return sendError(res, 404, 'Member not found.', 'NOT_FOUND');
     if (parsed.data.role) mem.role = parsed.data.role;
     if (typeof parsed.data.approvalLimitUsd === 'number') mem.approvalLimitUsd = parsed.data.approvalLimitUsd;
-    logAudit('Claire Bennett', 'org.member_updated', mem.email, `Role ${mem.role}, limit $${mem.approvalLimitUsd}.`);
+    const memberUpdateHash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([mem.role, mem.approvalLimitUsd]))
+      .digest('hex')
+      .slice(0, 16);
+    logAudit(sessionActor(req), 'org.member_updated', mem.email, `Role ${mem.role}, limit $${mem.approvalLimitUsd}.`);
     await dispatchEmail(state, {
       eventType: 'org.member_updated',
       to: Array.from(new Set([...recipientsFor(state, 'owner'), mem.email])),
       resourceId: mem.id,
-      idempotencyKey: `member:${mem.id}:updated:${Date.now()}`,
+      idempotencyKey: `member:${mem.id}:updated:${memberUpdateHash}`,
       data: {
         email: mem.email,
         role: mem.role,
@@ -1314,7 +1512,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       return sendError(res, 409, 'Cannot remove the sole organization Owner.', 'CONFLICT');
     }
     state.organization.members = state.organization.members.filter((m) => m.id !== mem.id);
-    logAudit('Claire Bennett', 'org.member_removed', mem.email, 'Removed workspace member.', 'flagged');
+    logAudit(sessionActor(req), 'org.member_removed', mem.email, 'Removed workspace member.', 'flagged');
     await dispatchEmail(state, {
       eventType: 'org.member_removed',
       to: recipientsFor(state, 'owner'),
@@ -1334,18 +1532,24 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     if (has && state.organization.approvedProtocols.length <= 1) {
       return sendError(res, 409, 'At least one protocol must remain approved.', 'CONFLICT');
     }
+    if (req.body?.dataRetentionDays !== undefined) {
+      const retentionRaw = req.body.dataRetentionDays;
+      if (typeof retentionRaw !== 'number' || !Number.isFinite(retentionRaw)) {
+        return sendError(res, 400, 'dataRetentionDays must be a number between 30 and 2,555 days.', 'VALIDATION_ERROR');
+      }
+    }
     state.organization.approvedProtocols = has
       ? state.organization.approvedProtocols.filter((p) => p !== protocol)
       : [...state.organization.approvedProtocols, protocol];
-    if (typeof req.body?.dataRetentionDays === 'number') {
+    if (req.body?.dataRetentionDays !== undefined && typeof req.body.dataRetentionDays === 'number') {
       state.organization.dataRetentionDays = Math.max(30, Math.min(2555, req.body.dataRetentionDays));
     }
-    logAudit('Claire Bennett', 'org.protocols_updated', state.organization.id, `Approved protocols: ${state.organization.approvedProtocols.join(', ')}`);
+    logAudit(sessionActor(req), 'org.protocols_updated', state.organization.id, `Approved protocols: ${state.organization.approvedProtocols.join(', ')}`);
     await dispatchEmail(state, {
       eventType: 'org.protocols_updated',
       to: recipientsFor(state, 'security'),
       resourceId: state.organization.id,
-      idempotencyKey: `org:protocols:${Date.now()}`,
+      idempotencyKey: `org:protocols:${protocol}:${crypto.createHash('sha256').update(state.organization.approvedProtocols.join(',')).digest('hex').slice(0, 16)}`,
       data: { protocols: state.organization.approvedProtocols.join(', ') },
     });
     saveState(state);
@@ -1358,13 +1562,14 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       return sendError(res, 400, 'Retention must be between 30 and 2,555 days.', 'VALIDATION_ERROR');
     }
     const state = loadState();
+    const retentionPrevDays = state.organization.dataRetentionDays;
     state.organization.dataRetentionDays = Math.round(days);
-    logAudit('Claire Bennett', 'org.retention_updated', state.organization.id, `Retention set to ${state.organization.dataRetentionDays} days.`);
+    logAudit(sessionActor(req), 'org.retention_updated', state.organization.id, `Retention set to ${state.organization.dataRetentionDays} days.`);
     await dispatchEmail(state, {
       eventType: 'org.retention_updated',
       to: recipientsFor(state, 'security'),
       resourceId: state.organization.id,
-      idempotencyKey: `org:retention:${Date.now()}`,
+      idempotencyKey: `org:retention:${retentionPrevDays}->${state.organization.dataRetentionDays}`,
       data: { dataRetentionDays: state.organization.dataRetentionDays },
     });
     saveState(state);
@@ -1387,7 +1592,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       eventType: 'org.notifications_updated',
       to: recipientsFor(state, 'owner'),
       resourceId: state.organization.id,
-      idempotencyKey: `org:notifications:${Date.now()}`,
+      idempotencyKey: `org:notifications:${crypto.createHash('sha256').update(JSON.stringify(state.notificationPrefs)).digest('hex').slice(0, 16)}`,
       data: { organizationName: state.organization.name },
       details: Object.entries(state.notificationPrefs).map(([key, value]) => ({
         label: key,
@@ -1422,14 +1627,16 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
       protocol: (sim.sharedProtocols[0] || 'mixed') as AgentProtocol | 'mixed',
       diversityScore: sim.diversityScore,
       estimatedTotalUsd: Math.round(sim.totalWithFeeUsd),
-      createdBy: 'Claire Bennett',
+      createdBy: sessionActor(req),
       createdAt: new Date().toISOString(),
     };
     state.teamPresets.unshift(preset);
+    if (state.teamPresets.length > 100) state.teamPresets = state.teamPresets.slice(0, 100);
     await dispatchEmail(state, {
       eventType: 'org.team_preset_created',
       to: recipientsFor(state, 'owner'),
-      resourceId: preset.id,
+      resourceId: `team:${preset.name}`,
+      idempotencyKey: `org:team_preset:${crypto.createHash('sha256').update([preset.name, preset.objective, preset.agentIds.join(',')].join('|')).digest('hex').slice(0, 16)}`,
       data: {
         teamName: preset.name,
         agentCount: chosen.length,
@@ -1457,13 +1664,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const wh = state.webhooks.find((w) => w.id === req.params.id);
     if (!wh) return sendError(res, 404, 'Webhook not found.', 'NOT_FOUND');
+    if (wh.status === parsed.data.status) {
+      return res.json({ ...sanitizeWebhookRecord(wh), unchanged: true });
+    }
+    const whPrevStatus = wh.status;
     wh.status = parsed.data.status;
-    logAudit('Developer Console', 'webhook.status_changed', wh.id, `${wh.url} -> ${wh.status}.`);
+    logAudit(sessionActor(req), 'webhook.status_changed', wh.id, `${wh.url} -> ${wh.status}.`);
     await dispatchEmail(state, {
       eventType: 'webhook.status_changed',
       to: recipientsFor(state, 'security'),
       resourceId: wh.id,
-      idempotencyKey: `webhook:${wh.id}:${wh.status}:${Date.now()}`,
+      idempotencyKey: `webhook:${wh.id}:${whPrevStatus}->${wh.status}`,
       data: { status: wh.status, url: wh.url },
     });
     saveState(state);
@@ -1475,7 +1686,7 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const existing = state.webhooks.find((w) => w.id === req.params.id);
     if (!existing) return sendError(res, 404, 'Webhook not found.', 'NOT_FOUND');
     state.webhooks = state.webhooks.filter((w) => w.id !== req.params.id);
-    logAudit('Developer Console', 'webhook.deleted', existing.id, `Deleted webhook ${existing.url}.`);
+    logAudit(sessionActor(req), 'webhook.deleted', existing.id, `Deleted webhook ${existing.url}.`);
     saveState(state);
     res.json({ ok: true });
   });
@@ -1485,10 +1696,20 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const wh = state.webhooks.find((w) => w.id === req.params.id);
     if (!wh) return sendError(res, 404, 'Webhook not found.', 'NOT_FOUND');
     if (wh.status !== 'active') return sendError(res, 409, 'Resume this webhook endpoint before sending a test delivery.', 'WEBHOOK_PAUSED');
-    const eventType = String(req.body?.eventType || wh.events[0] || 'contract.settled');
+    if (!(await isSafeHttpsUrl(wh.url))) {
+      return sendError(res, 400, 'Webhook URL failed safety policy (no loopback/private addresses).', 'SSRF_BLOCKED');
+    }
+    if (!wh.events || wh.events.length === 0) {
+      return sendError(res, 400, 'Webhook has no subscribed events; add subscriptions before testing.', 'VALIDATION_ERROR');
+    }
+    const requestedEventType = req.body && typeof req.body.eventType === 'string' ? req.body.eventType : undefined;
+    if (requestedEventType !== undefined && !wh.events.includes(requestedEventType)) {
+      return sendError(res, 400, `Webhook is not subscribed to "${requestedEventType}"; test deliveries use subscribed events only.`, 'VALIDATION_ERROR');
+    }
+    const eventType = requestedEventType || wh.events[0];
     // Queue a real HMAC-signed delivery through the durable worker with retries.
     const log = await enqueueWebhookTest(state, wh, eventType);
-    logAudit('Developer Console', 'webhook.test_queued', wh.id, `Queued signed test delivery "${eventType}" for ${wh.url}.`);
+    logAudit(sessionActor(req), 'webhook.test_queued', wh.id, `Queued signed test delivery "${eventType}" for ${wh.url}.`);
     saveState(state);
     res.status(202).json(log);
   });
@@ -1497,17 +1718,21 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const key = state.apiKeys.find((k) => k.id === req.params.id);
     if (!key) return sendError(res, 404, 'API key not found.', 'NOT_FOUND');
+    if (key.status !== 'active' || (key.expiresAt && new Date(key.expiresAt).getTime() <= Date.now())) {
+      return sendError(res, 409, 'Revoked or expired API keys cannot be rotated. Mint a new key instead.', 'KEY_REVOKED');
+    }
+    const preRotateHash = key.keyHash;
     const newSuffix = crypto.randomBytes(2).toString('hex');
     const newSecret = `mw_live_${crypto.randomBytes(12).toString('hex')}`;
     key.prefix = `mw_live_rot_${newSuffix}`;
     key.keyHash = hashApiKey(newSecret);
-    key.lastUsedAt = new Date().toISOString();
     key.status = 'active';
-    logAudit('Developer Console', 'apikey.rotated', key.id, `Rotated key "${key.name}".`);
+    logAudit(sessionActor(req), 'apikey.rotated', key.id, `Rotated key "${key.name}".`);
     await dispatchEmail(state, {
       eventType: 'apikey.rotated',
       to: recipientsFor(state, 'security'),
       resourceId: key.id,
+      idempotencyKey: `apikey:${key.id}:rotated:${preRotateHash}`,
       data: { name: key.name, prefix: key.prefix },
     });
     saveState(state);
@@ -1536,26 +1761,46 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
   app.post('/api/v1/disputes/:id/evidence', async (req, res) => {
     const schema = z.object({
       summary: z.string().trim().min(4).max(500),
-      side: z.enum(['buyer', 'operator', 'mediator']).default('mediator'),
-      author: z.string().trim().min(1).max(80).default('Admin Desk'),
+      side: z.enum(['buyer', 'operator', 'mediator']),
+      author: z.string().trim().min(1).max(80).optional(),
     });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return sendError(res, 400, 'Evidence summary is required.', 'VALIDATION_ERROR');
+    if (!parsed.success) return sendError(res, 400, 'Evidence summary and side are required.', 'VALIDATION_ERROR');
     const state = loadState();
     const dispute = state.disputes.find((d) => d.id === req.params.id);
     if (!dispute) return sendError(res, 404, 'Dispute not found.', 'NOT_FOUND');
+    if (dispute.status !== 'open' && dispute.status !== 'investigating') {
+      return sendError(res, 409, `Dispute is ${dispute.status}; evidence is closed.`, 'DISPUTE_FROZEN');
+    }
+    if (parsed.data.side === 'mediator' && ((req as any).auth?.role) !== 'Security Officer') {
+      return sendError(res, 403, 'Only a Security Officer can attach neutral mediator evidence.', 'FORBIDDEN_SIDE');
+    }
+    if (parsed.data.side === 'operator') {
+      const disputeContract = state.contracts.find((c) => c.id === dispute.contractId);
+      const disputeAgent = disputeContract ? state.agents.find((a) => a.id === disputeContract.agentId) : undefined;
+      const operatorEmail = disputeAgent?.operatorEmail;
+      const callerEmail = ((req as any).auth?.email as string | undefined) || ((req as any).auth?.user?.email as string | undefined);
+      if (!operatorEmail || !callerEmail || callerEmail.toLowerCase() !== operatorEmail.toLowerCase()) {
+        return sendError(res, 403, 'Only the disputed specialist operator can attach operator-side evidence.', 'FORBIDDEN_SIDE');
+      }
+    }
+    const evidenceActor = sessionActor(req);
     const item = {
       id: `de-${crypto.randomBytes(3).toString('hex')}`,
       disputeId: dispute.id,
-      ...parsed.data,
+      summary: parsed.data.summary,
+      side: parsed.data.side,
+      author: evidenceActor,
       createdAt: new Date().toISOString(),
     };
     state.disputeEvidence.unshift(item);
-    logAudit(parsed.data.author, 'dispute.evidence_added', dispute.id, `${parsed.data.side} evidence attached to ${dispute.id}.`);
+    if (state.disputeEvidence.length > 200) state.disputeEvidence = state.disputeEvidence.slice(0, 200);
+    logAudit(evidenceActor, 'dispute.evidence_added', dispute.id, `${parsed.data.side} evidence attached to ${dispute.id}.`);
     await dispatchEmail(state, {
       eventType: 'dispute.evidence_added',
       to: recipientsFor(state, 'billing'),
-      resourceId: item.id,
+      resourceId: `dispute:${dispute.id}:${parsed.data.side}`,
+      idempotencyKey: `dispute:${dispute.id}:evidence:${crypto.createHash('sha256').update(`${parsed.data.summary}|${parsed.data.side}`).digest('hex').slice(0, 16)}`,
       data: {
         disputeId: dispute.id,
         author: item.author,
@@ -1571,8 +1816,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
     const cat = state.categories.find((c) => c.id === req.params.catId);
     if (!cat) return sendError(res, 404, 'Category not found.', 'NOT_FOUND');
-    const target = decodeURIComponent(req.params.skill).toLowerCase();
-    cat.skills = cat.skills.filter((s) => s.toLowerCase() !== target);
+    // Express decodes the path parameter exactly once; decoding again would
+    // crash on a literal '%' and let double-encoded payloads match unintended
+    // spellings. Match the single-decoded skill exactly (case-insensitive id).
+    const rawSkill = req.params.skill;
+    if (rawSkill === undefined || rawSkill === '') {
+      return sendError(res, 400, 'Skill name is required.', 'VALIDATION_ERROR');
+    }
+    const target = rawSkill.toLowerCase();
+    const match = cat.skills.find((s) => s.toLowerCase() === target);
+    if (!match) return sendError(res, 404, 'Skill not found in category.', 'NOT_FOUND');
+    cat.skills = cat.skills.filter((s) => s !== match);
     saveState(state);
     res.json(cat);
   });

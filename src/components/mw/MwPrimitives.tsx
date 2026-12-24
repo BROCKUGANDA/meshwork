@@ -1,12 +1,17 @@
 import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
 
-export const formatUsd = (amount: number): string =>
-  new Intl.NumberFormat('en-US', {
+export const formatUsd = (amount: number): string => {
+  // Money always keeps cents: never round $150.75 up to $151 or drop a $0.005 fee.
+  if (!Number.isFinite(amount)) return '$0.00';
+  const safe = Math.abs(amount) < 0.005 ? 0 : amount;
+  return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
-    maximumFractionDigits: 0,
-  }).format(amount);
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(safe);
+};
 
 export const formatShortDate = (iso: string): string => {
   if (!iso || iso === 'Never') return iso || '—';

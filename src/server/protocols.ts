@@ -12,12 +12,25 @@ import crypto from 'crypto';
 import type { AgentProfile, MarketplaceState } from '../domain/types';
 import { assertSafeOutboundUrl } from './net';
 import { registerJobHandler, type JobRecord } from './jobs';
-import { loadState, runWithContext, saveState } from './store';
+import { DEFAULT_TENANT_ID, listTenantStates, loadState, runWithContext, saveState } from './store';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 
+const seenCallbackReplays = new Map<string, number>();
+const seenMessageIds = new Set<string>();
+
 export function agentTransportSecret(): string {
-  return process.env.A2A_SIGNING_SECRET || process.env.MESHWORK_AGENT_SECRET || 'meshwork-dev-agent-secret';
+  const secret = process.env.A2A_SIGNING_SECRET || process.env.MESHWORK_AGENT_SECRET;
+  if (!secret) {
+    throw new Error('A2A_SIGNING_SECRET is not configured; refusing to fall back to a public dev secret.');
+  }
+  return secret;
+}
+
+/** Tenant-scoped callback secret derived from the deployment secret. */
+export function tenantTransportSecret(tenantId: string): string {
+  const master = agentTransportSecret();
+  return crypto.createHmac('sha256', master).update(`meshwork-a2a-tenant:${tenantId}`).digest('hex');
 }
 
 export function signHmac(secret: string, timestamp: string, rawBody: string | Buffer): string {
@@ -91,11 +104,15 @@ export async function sendA2AMessage(
     contextPacket: string[];
     tenantId: string;
     callbackUrl?: string;
+    callbackSecret?: string;
   }
 ): Promise<A2ADispatchResult> {
   const url = await assertSafeOutboundUrl(agent.endpointUrl);
   const timestamp = Math.floor(Date.now() / 1000).toString();
-  const messageId = crypto.randomUUID();
+  // Stable message identity across retries so a redelivery is an idempotent
+  // replay of the same delegation message, not a new message the external
+  // agent cannot dedupe.
+  const messageId = crypto.createHash('sha256').update(`a2a:${params.delegationId}:${params.workspaceId}`).digest('hex').slice(0, 32);
   const envelope = {
     jsonrpc: '2.0',
     id: `a2a-${crypto.randomBytes(6).toString('hex')}`,
@@ -107,7 +124,7 @@ export async function sendA2AMessage(
         parts: [
           {
             kind: 'text',
-            text: `MESHWORK delegated subtask (${params.delegationId}): ${params.scopedTask}\nWorkspace: ${params.workspaceId}\nBudget cap: $${params.budgetCapUsd} USD\nGranted context: ${params.contextPacket.join(', ')}`,
+            text: `MESHWORK delegated subtask (${params.delegationId}): ${params.scopedTask}\nWorkspace: ${params.workspaceId}\nBudget cap: $${Number.isFinite(params.budgetCapUsd) ? params.budgetCapUsd : 0} USD\nGranted context: ${(params.contextPacket ?? []).join(', ')}`,
           },
         ],
         contextId: params.workspaceId,
@@ -121,6 +138,7 @@ export async function sendA2AMessage(
           budgetCapUsd: params.budgetCapUsd,
           grantedContext: params.contextPacket,
           callbackUrl: params.callbackUrl,
+          callbackSecret: params.callbackSecret ?? tenantTransportSecret(params.tenantId),
         },
       },
       configuration: { acceptedOutputModes: ['application/json', 'text/plain'] },
@@ -347,6 +365,9 @@ export async function dispatchDelegationJob(job: JobRecord): Promise<void> {
     if (delegation.status === 'cancelled' || delegation.status === 'rejected') return;
 
     try {
+      if (!delegation.callbackSecret) {
+        delegation.callbackSecret = crypto.randomBytes(24).toString('hex');
+      }
       const result = await sendA2AMessage(agent, {
         workspaceId,
         delegationId,
@@ -355,6 +376,7 @@ export async function dispatchDelegationJob(job: JobRecord): Promise<void> {
         contextPacket: delegation.grantedContext,
         tenantId: job.tenantId,
         callbackUrl,
+        callbackSecret: delegation.callbackSecret,
       });
       delegation.dispatchStatus = 'sent';
       delegation.remoteTaskId = result.remoteTaskId;
@@ -424,14 +446,72 @@ export function registerProtocolRoutes(
     broadcastEvent: (event: { type: string; summary: string; timestamp: string }) => void;
   }
 ): void {
+  // Fail closed at startup: no A2A signing secret configured means HMAC auth
+  // would degenerate to a public dev constant.
+  agentTransportSecret();
   const { sendError, broadcastEvent } = helpers;
 
   app.post('/api/v1/a2a/inbox', async (req, res) => {
     const rawBody = (req as import('express').Request & { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body || {}));
     const timestamp = req.header('x-meshwork-timestamp') || '';
     const signature = req.header('x-meshwork-signature') || '';
-    if (!verifyHmacSignature({ secret: agentTransportSecret(), timestamp, rawBody, signature })) {
-      return sendError(res, 401, 'Invalid A2A callback signature or timestamp.', 'INVALID_A2A_SIGNATURE');
+    const rpcEarly = (req.body || {}) as { params?: { tenantId?: string } };
+    const claimedTenantId = rpcEarly.params?.tenantId || '';
+    if (claimedTenantId) {
+      let secretCandidates: string[];
+      try {
+        secretCandidates =
+          claimedTenantId === DEFAULT_TENANT_ID
+            ? [agentTransportSecret(), tenantTransportSecret(DEFAULT_TENANT_ID)]
+            : [tenantTransportSecret(claimedTenantId)];
+      } catch {
+        secretCandidates = [];
+      }
+      let verified = secretCandidates.some((secret) =>
+        verifyHmacSignature({ secret, timestamp, rawBody, signature })
+      );
+      if (!verified) {
+        // Fall back to the delegation's own callback secret: only the dispatcher
+        // and the external agent know it, so a signature that verifies binds the
+        // caller to that delegation even without the tenant transport secret.
+        const earlyParams = ((req.body || {}) as { params?: { delegationId?: unknown; tenantId?: unknown } }).params;
+        const earlyDelId = typeof earlyParams?.delegationId === 'string' ? earlyParams.delegationId : '';
+        if (earlyDelId && earlyParams?.tenantId === claimedTenantId) {
+          outer: for (const entry of listTenantStates()) {
+            if (entry.tenantId !== claimedTenantId) continue;
+            for (const ws of entry.state.workspaces || []) {
+              const del = (ws.delegations || []).find((d) => d.id === earlyDelId);
+              if (!del) continue;
+              if (typeof del.callbackSecret === 'string' && del.callbackSecret) {
+                if (verifyHmacSignature({ secret: del.callbackSecret, timestamp, rawBody, signature })) {
+                  verified = true;
+                }
+              }
+              break outer;
+            }
+          }
+        }
+      }
+      if (!verified) {
+        return sendError(res, 401, 'Invalid A2A callback signature or timestamp.', 'INVALID_A2A_SIGNATURE');
+      }
+      // Replay protection: the same timestamp+signature pair must not be accepted twice.
+      const replayKey = `${timestamp}|${signature}`;
+      const replayNow = Math.floor(Date.now() / 1000);
+      if (seenCallbackReplays.has(replayKey)) {
+        return sendError(res, 401, 'Replayed A2A callback.', 'REPLAYED_A2A_CALLBACK');
+      }
+      seenCallbackReplays.set(replayKey, replayNow);
+      if (seenCallbackReplays.size > 1000) {
+        for (const [key, ts] of seenCallbackReplays) {
+          if (replayNow - ts > 300) seenCallbackReplays.delete(key);
+        }
+      }
+      while (seenCallbackReplays.size > 2000) {
+        const oldest = seenCallbackReplays.keys().next().value as string;
+        if (oldest === undefined) break;
+        seenCallbackReplays.delete(oldest);
+      }
     }
     const rpc = (req.body || {}) as {
       id?: string | number;
@@ -447,6 +527,22 @@ export function registerProtocolRoutes(
     const params = rpc.params || {};
     const workspaceId = params.workspaceId || '';
     const tenantId = params.tenantId || '';
+    const messageId = params.message?.messageId;
+    if (typeof messageId === 'string' && messageId) {
+      if (seenMessageIds.has(messageId)) {
+        return res.json({
+          jsonrpc: '2.0',
+          id: rpc.id ?? null,
+          result: { accepted: false, reason: 'Duplicate messageId; callback already processed.' },
+        });
+      }
+      seenMessageIds.add(messageId);
+      if (seenMessageIds.size > 2000) {
+        const entries = Array.from(seenMessageIds);
+        seenMessageIds.clear();
+        entries.slice(-1000).forEach((k) => seenMessageIds.add(k));
+      }
+    }
     const text = (params.message?.parts || []).map((p) => p.text || '').join(' ').trim() || params.status?.message || 'Agent callback received';
     if (!workspaceId || !tenantId) {
       return res.json({ jsonrpc: '2.0', id: rpc.id ?? null, result: { accepted: false, reason: 'Missing workspaceId/tenantId metadata.' } });
@@ -457,6 +553,21 @@ export function registerProtocolRoutes(
       if (!ws) return { accepted: false, reason: 'Workspace not found for tenant.' };
       const now = new Date().toISOString();
       const delegation = params.delegationId ? ws.delegations.find((d) => d.id === params.delegationId) : undefined;
+      if (delegation && delegation.callbackSecret) {
+        const delegationOk = verifyHmacSignature({ secret: delegation.callbackSecret, timestamp, rawBody, signature });
+        const platformOk =
+          tenantId === DEFAULT_TENANT_ID &&
+          (() => {
+            try {
+              return verifyHmacSignature({ secret: agentTransportSecret(), timestamp, rawBody, signature });
+            } catch {
+              return false;
+            }
+          })();
+        if (!delegationOk && !platformOk) {
+          return { accepted: false, reason: 'Delegation callback secret mismatch.' };
+        }
+      }
       if (delegation) {
         delegation.dispatchStatus = 'acknowledged';
       }

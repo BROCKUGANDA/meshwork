@@ -74,8 +74,9 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
     });
   }, [state.contracts, statusFilter, query]);
 
-  const selectedContract =
-    state.contracts.find((c) => c.id === selectedId) || filteredContracts[0] || null;
+  // A stale or unknown id must never silently arm money actions on the first
+  // list item: reject it (null detail) instead.
+  const selectedContract = state.contracts.find((c) => c.id === selectedId) || null;
   const sla = selectedContract ? computeContractSlaMetrics(selectedContract) : null;
   const linkedWorkspace = selectedContract
     ? state.workspaces.find((w) => w.contractId === selectedContract.id)
@@ -296,6 +297,14 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
           </div>
 
           {/* Contract Detail */}
+          {!selectedContract && selectedId ? (
+            <div className="lg:col-span-7 space-y-5 min-w-0">
+              <MwEmptyState
+                title="Contract not found"
+                description="This contract no longer exists or is outside your scope. Pick one from the list."
+              />
+            </div>
+          ) : null}
           {selectedContract && sla && (
             <div className="lg:col-span-7 space-y-5 min-w-0">
               <MwSurface className="p-5 sm:p-6 space-y-5">
@@ -396,7 +405,8 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
                                 <CheckCircle2 className="w-3.5 h-3.5" /> Verify
                               </MwButton>
                             )}
-                            {m.status === 'verified' && !['cancelled', 'refunded'].includes(selectedContract.status) && (
+                            {m.status === 'verified' &&
+                              !['cancelled', 'refunded', 'disputed'].includes(selectedContract.status) && (
                               <MwButton
                                 variant="primary"
                                 size="sm"

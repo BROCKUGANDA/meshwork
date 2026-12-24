@@ -158,22 +158,55 @@ export function planDisplayName(planId: BillingPlanId): string {
 
 export function computePeriodEnd(startIso: string, interval: BillingInterval): string {
   const start = new Date(startIso);
-  const end = new Date(start.getTime());
+  if (Number.isNaN(start.getTime())) throw new RangeError(`Invalid period start: ${startIso}`);
   if (interval === 'annual') {
+    const end = new Date(start.getTime());
     end.setUTCFullYear(end.getUTCFullYear() + 1);
-  } else {
-    end.setUTCMonth(end.getUTCMonth() + 1);
+    return end.toISOString();
   }
-  return end.toISOString();
+  // Month arithmetic must not roll over: Jan 31 + 1 month is Feb 28/29, not Mar 3.
+  const dayOfMonth = start.getUTCDate();
+  const targetMonth = start.getUTCMonth() + 1;
+  const targetYear = start.getUTCFullYear() + Math.floor(targetMonth / 12);
+  const monthIndex = ((targetMonth % 12) + 12) % 12;
+  const lastDayOfMonth = new Date(Date.UTC(targetYear, monthIndex + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(dayOfMonth, lastDayOfMonth);
+  return new Date(
+    Date.UTC(
+      targetYear,
+      monthIndex,
+      clampedDay,
+      start.getUTCHours(),
+      start.getUTCMinutes(),
+      start.getUTCSeconds(),
+      start.getUTCMilliseconds()
+    )
+  ).toISOString();
 }
 
 export function addIntervalIso(startIso: string, interval: BillingInterval, periods = 1): string {
-  const end = new Date(computePeriodEnd(startIso, interval));
-  for (let i = 1; i < periods; i += 1) {
-    const next = computePeriodEnd(end.toISOString(), interval);
-    end.setTime(new Date(next).getTime());
+  if (periods <= 0) return startIso;
+  // Anchor every period on the original start day-of-month so chained months
+  // never drift (Jan 31 + 2 months is Mar 31, not Mar 28 via Feb 28).
+  const start = new Date(startIso);
+  if (Number.isNaN(start.getTime())) throw new RangeError(`Invalid period start: ${startIso}`);
+  const dayOfMonth = start.getUTCDate();
+  if (interval === 'annual') {
+    const targetYear = start.getUTCFullYear() + periods;
+    const lastDay = new Date(Date.UTC(targetYear, start.getUTCMonth() + 1, 0)).getUTCDate();
+    const clampedDay = Math.min(dayOfMonth, lastDay);
+    return new Date(
+      Date.UTC(targetYear, start.getUTCMonth(), clampedDay, start.getUTCHours(), start.getUTCMinutes(), start.getUTCSeconds(), start.getUTCMilliseconds())
+    ).toISOString();
   }
-  return end.toISOString();
+  const totalMonths = start.getUTCMonth() + periods;
+  const targetYear = start.getUTCFullYear() + Math.floor(totalMonths / 12);
+  const monthIndex = ((totalMonths % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(targetYear, monthIndex + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(dayOfMonth, lastDay);
+  return new Date(
+    Date.UTC(targetYear, monthIndex, clampedDay, start.getUTCHours(), start.getUTCMinutes(), start.getUTCSeconds(), start.getUTCMilliseconds())
+  ).toISOString();
 }
 
 export function daysRemaining(iso: string, now = Date.now()): number {

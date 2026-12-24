@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Bookmark,
@@ -15,7 +15,7 @@ import {
 import type { MarketplaceState, TaskSpec, TaskStatus, TaskTemplate } from '../domain/types';
 import { TASK_STATE_TRANSITIONS, matchAgentsToTask, recommendTeamEnsemble } from '../domain/engine';
 import { MwSpecializationMark } from '../components/mw/MwMarks';
-import { MwButton, MwModal, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
+import { MwButton, MwEmptyState, MwModal, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
 import { downloadExportFile } from '../lib/download';
 
@@ -67,12 +67,38 @@ export const TasksPage: React.FC<TasksPageProps> = ({
     [state.tasks, statusFilter]
   );
 
-  const activeTask = state.tasks.find((t) => t.id === (selectedTaskId || activeTaskId)) || visibleTasks[0] || state.tasks[0];
+  const routeTaskId = selectedTaskId ?? null;
+  const activeTask =
+    routeTaskId !== null
+      ? state.tasks.find((t) => t.id === routeTaskId) || null
+      : state.tasks.find((t) => t.id === activeTaskId) || visibleTasks[0] || state.tasks[0] || null;
   const matches = useMemo(() => (activeTask ? matchAgentsToTask(state.agents, activeTask) : []), [state.agents, activeTask]);
   const teamRec = useMemo(() => (activeTask && showTeamRec ? recommendTeamEnsemble(state.agents, activeTask, 3) : null), [state.agents, activeTask, showTeamRec]);
   const taskProposals = useMemo(() => (activeTask ? state.proposals.filter((p) => p.taskId === activeTask.id) : []), [state.proposals, activeTask]);
   const shortlisted = activeTask ? state.shortlistedAgentIdsByTask[activeTask.id] || [] : [];
   const allSkills = state.categories.flatMap((c) => c.skills);
+
+  // Prop-driven modal/selection must win over stale same-instance state when the
+  // query param changes without remounting (?new=1 transitions).
+  useEffect(() => {
+    setCreateOpen(openCreateInitially);
+  }, [openCreateInitially]);
+
+  useEffect(() => {
+    if (selectedTaskId) setActiveTaskId(selectedTaskId);
+  }, [selectedTaskId]);
+
+  // An unknown assignment id must never fall back to the first visible task
+  // (money actions would target the wrong entity): reject the route instead.
+  if (selectedTaskId != null && !state.tasks.some((t) => t.id === selectedTaskId)) {
+    return (
+      <MwEmptyState
+        title="Assignment not found"
+        description="This assignment does not exist or was deleted. Pick one from the list."
+        action={<MwButton onClick={() => onNavigate('/app/tasks')}>Back to Assignments</MwButton>}
+      />
+    );
+  }
 
   const applyTemplate = (tpl: TaskTemplate) => {
     setTitle(tpl.name);

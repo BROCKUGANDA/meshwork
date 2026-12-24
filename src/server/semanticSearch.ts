@@ -13,7 +13,8 @@
 
 import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
-import { cosineSimilarity, embedText, toPgVectorLiteral } from './embeddings';
+import { cosineSimilarity, embedText, toPgVectorLiteral, EMBEDDING_DIM } from './embeddings';
+import { getCacheStatus } from './cache';
 import { isPgEnabled, isPgvectorEnabled, query } from './db';
 import {
   getCurrentTenantId,
@@ -32,6 +33,7 @@ interface EmbeddingDoc {
 }
 
 const memoryIndex = new Map<string, EmbeddingDoc>();
+const reindexFlights = new Map<string, Promise<{ agentsIndexed: number; tasks: number; artifacts: number }>>();
 
 export function getSearchEngineMode(): 'pgvector' | 'memory' {
   return isPgvectorEnabled() ? 'pgvector' : 'memory';
@@ -80,15 +82,22 @@ function agentsOf() {
 export async function syncGlobalAgents(agents?: ReturnType<typeof agentsOf>): Promise<number> {
   const list = agents || agentsOf();
   const globalTenant = '__global__';
-  if (isPgvectorEnabled()) {
-    await query(`DELETE FROM meshwork_embeddings WHERE tenant_id = $1 AND entity_type = 'agent'`, [globalTenant]);
-  } else {
-    for (const [key, doc] of memoryIndex) {
-      if (doc.tenantId === globalTenant && doc.entityType === 'agent') memoryIndex.delete(key);
-    }
-  }
+  const wanted = new Set<string>();
+  // Upsert every current document first (search keeps working throughout), then
+  // delete only the rows that no longer exist, so the index is never emptied.
   for (const agent of list) {
     await upsertDoc(globalTenant, 'agent', agent.id, agentDocContent(agent));
+    wanted.add(agent.id);
+  }
+  if (isPgvectorEnabled()) {
+    await query(
+      `DELETE FROM meshwork_embeddings WHERE tenant_id = $1 AND entity_type = 'agent' AND entity_id NOT IN (SELECT unnest($2::text[]))`,
+      [globalTenant, [...wanted]]
+    );
+  } else {
+    for (const [key, doc] of [...memoryIndex.entries()]) {
+      if (doc.tenantId === globalTenant && doc.entityType === 'agent' && !wanted.has(doc.entityId)) memoryIndex.delete(key);
+    }
   }
   return list.length;
 }
@@ -98,13 +107,7 @@ export async function syncTenantEmbeddings(
   state: ReturnType<typeof loadState>,
   tenantId: string = getCurrentTenantId()
 ): Promise<{ tasks: number; artifacts: number }> {
-  if (isPgvectorEnabled()) {
-    await query(`DELETE FROM meshwork_embeddings WHERE tenant_id = $1 AND entity_type IN ('task','artifact')`, [tenantId]);
-  } else {
-    for (const [key, doc] of memoryIndex) {
-      if (doc.tenantId === tenantId && (doc.entityType === 'task' || doc.entityType === 'artifact')) memoryIndex.delete(key);
-    }
-  }
+  const wanted = new Set<string>();
   let tasks = 0;
   for (const task of state.tasks) {
     const content = [
@@ -118,6 +121,7 @@ export async function syncTenantEmbeddings(
       `model ${task.commercialModel} sensitivity ${task.dataSensitivity}`,
     ].join(' ');
     await upsertDoc(tenantId, 'task', task.id, content);
+    wanted.add(task.id);
     tasks += 1;
   }
   let artifacts = 0;
@@ -125,7 +129,26 @@ export async function syncTenantEmbeddings(
     for (const art of ws.artifacts) {
       const content = [art.title, art.summary, art.format, `workspace ${ws.title}`, `submitted by ${art.submittedBy}`].join(' ');
       await upsertDoc(tenantId, 'artifact', `${ws.id}:${art.id}`, content);
+      wanted.add(`${ws.id}:${art.id}`);
       artifacts += 1;
+    }
+  }
+  // Sweep stale rows only after every current document is in place, so the
+  // tenant index is never emptied mid-rebuild.
+  if (isPgvectorEnabled()) {
+    await query(
+      `DELETE FROM meshwork_embeddings WHERE tenant_id = $1 AND entity_type IN ('task','artifact') AND entity_id NOT IN (SELECT unnest($2::text[]))`,
+      [tenantId, [...wanted]]
+    );
+  } else {
+    for (const [key, doc] of [...memoryIndex.entries()]) {
+      if (
+        doc.tenantId === tenantId &&
+        (doc.entityType === 'task' || doc.entityType === 'artifact') &&
+        !wanted.has(doc.entityId)
+      ) {
+        memoryIndex.delete(key);
+      }
     }
   }
   return { tasks, artifacts };
@@ -286,7 +309,15 @@ export function registerSearchRoutes(
     const entityType = ['agent', 'task', 'artifact'].includes(typeRaw) ? (typeRaw as EmbeddingDoc['entityType']) : undefined;
     try {
       const tenantId = getCurrentTenantId();
-      const limit = Math.max(1, Math.min(25, Number(req.query.limit || 10)));
+      const rawLimit = Array.isArray(req.query.limit) ? req.query.limit[0] : req.query.limit;
+      let limit = 10;
+      if (rawLimit !== undefined) {
+        const parsed = Number(rawLimit);
+        if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+          return sendError(res, 400, 'Search limit must be an integer.', 'VALIDATION_ERROR');
+        }
+        limit = Math.max(1, Math.min(25, parsed));
+      }
       const out = await searchSemantic({ tenantId, query: q, entityType, limit });
       res.json({ query: q, ...out });
     } catch (err) {
@@ -295,22 +326,31 @@ export function registerSearchRoutes(
     }
   });
 
-  app.get('/api/v1/search/status', async (_req: Request, res: Response) => {
-    let indexed = memoryIndex.size;
+  app.get('/api/v1/search/status', async (req: Request, res: Response) => {
+    const tenantId = getCurrentTenantId();
+    let indexed = 0;
     if (isPgvectorEnabled()) {
       try {
-        const r = await query<{ count: string }>(`SELECT count(*)::text AS count FROM meshwork_embeddings`);
+        const r = await query<{ count: string }>(
+          `SELECT count(*)::text AS count FROM meshwork_embeddings WHERE tenant_id = $1`,
+          [tenantId]
+        );
         indexed = Number(r.rows[0]?.count || 0);
-      } catch {
-        indexed = 0;
+      } catch (err) {
+        console.error('[search] status count error:', err instanceof Error ? err.message : err);
+        return sendError(res, 503, 'Semantic index status is temporarily unavailable.', 'SEARCH_STATUS_UNAVAILABLE');
+      }
+    } else {
+      for (const doc of memoryIndex.values()) {
+        if (doc.tenantId === tenantId) indexed += 1;
       }
     }
     res.json({
       engine: getSearchEngineMode(),
       pgvectorExtension: isPgvectorEnabled(),
-      redisFreeFallback: false,
+      redisFreeFallback: getCacheStatus().provider === 'memory',
       indexedDocuments: indexed,
-      embeddingDimensions: 256,
+      embeddingDimensions: EMBEDDING_DIM,
     });
   });
 
@@ -320,11 +360,22 @@ export function registerSearchRoutes(
       return sendError(res, 403, 'Insufficient role to reindex semantic search.', 'INSUFFICIENT_ROLE');
     }
     try {
-      const state = loadState();
       const tenantId = getCurrentTenantId();
-      const agentsIndexed = await syncGlobalAgents(state.agents);
-      const counts = await syncTenantEmbeddings(state, tenantId);
-      res.json({ ok: true, engine: getSearchEngineMode(), tenantId, agentsIndexed, ...counts });
+      // Single-flight: concurrent reindex calls share one rebuild instead of
+      // stampeding duplicate full rebuilds.
+      if (!reindexFlights.has(tenantId)) {
+        const flight = (async () => {
+          const state = loadState();
+          const agentsIndexed = await syncGlobalAgents(state.agents);
+          const counts = await syncTenantEmbeddings(state, tenantId);
+          return { agentsIndexed, ...counts };
+        })();
+        reindexFlights.set(tenantId, flight.finally(() => {
+          reindexFlights.delete(tenantId);
+        }));
+      }
+      const result = await reindexFlights.get(tenantId) as { agentsIndexed: number; tasks: number; artifacts: number };
+      res.json({ ok: true, engine: getSearchEngineMode(), tenantId, ...result });
     } catch (err) {
       console.error('[search] reindex error:', err instanceof Error ? err.message : err);
       sendError(res, 500, 'Unable to rebuild the semantic index.', 'REINDEX_ERROR');

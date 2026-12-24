@@ -32,6 +32,7 @@ import {
   paystackDisableSubscription,
   paystackInitializeTransaction,
   paystackSubscriptionManageLink,
+  paystackSubunitsToUsd,
   paystackVerifyTransaction,
   usdToPaystackAmount,
   verifyPaystackWebhookSignature,
@@ -61,7 +62,7 @@ import type {
   PaymentWebhookEvent,
   Subscription,
 } from '../domain/types';
-import { listTenantStates, loadState, runWithContext, saveState } from './store';
+import { DEFAULT_TENANT_ID, listTenantStates, loadState, runWithContext, saveState } from './store';
 import { enqueueWebhookEvent } from './webhooks';
 import { applyPayoutTransferEvent } from './payouts';
 
@@ -130,6 +131,26 @@ function recordWebhookEvent(
   }
 }
 
+interface WebhookDedupeRow {
+  status: string;
+  inFlight?: boolean;
+  at: string;
+}
+
+/** Keyed, persisted webhook dedupe store: survives the 200-event audit ring. */
+function webhookDedupeStore(state: MarketplaceState): Record<string, WebhookDedupeRow> {
+  const billing = state.billing as MarketplaceState['billing'] & { webhookDedupe?: Record<string, WebhookDedupeRow> };
+  if (!billing.webhookDedupe) billing.webhookDedupe = {};
+  return billing.webhookDedupe;
+}
+
+/** Keyed, persisted renewal dedupe store: survives invoice-ring eviction. */
+function renewalRefStore(state: MarketplaceState): Record<string, { status: string; at: string }> {
+  const billing = state.billing as MarketplaceState['billing'] & { renewalRefs?: Record<string, { status: string; at: string }> };
+  if (!billing.renewalRefs) billing.renewalRefs = {};
+  return billing.renewalRefs;
+}
+
 function grantsSummary(addon: BillingAddon): string {
   const parts: string[] = [];
   if (addon.grants.verificationRuns) parts.push(`+${addon.grants.verificationRuns} verification run(s)`);
@@ -157,7 +178,9 @@ async function finalizePaymentTransaction(
     paystackPlanCode?: string;
   }
 ): Promise<{ alreadyProcessed: boolean; subscription?: Subscription; invoice?: BillingInvoice }> {
-  if (tx.status === 'success') {
+  if (tx.status === 'success' || tx.status === 'failed' || tx.status === 'abandoned' || tx.status === 'reversed') {
+    // Terminal states are never resurrected: a refunded/reversed/failed payment
+    // must stay failed even when a late success signal arrives.
     return { alreadyProcessed: true };
   }
 
@@ -480,14 +503,51 @@ async function processSubscriptionRenewal(
   params: {
     subscription: Subscription;
     reference: string;
-    amountSubunit: number;
-    currency: string;
+    amountSubunit?: number;
+    currency?: string;
     planCode?: string;
     paidAt?: string;
     mode: 'live' | 'test';
   }
-): Promise<{ duplicate: boolean; invoice?: BillingInvoice }> {
+): Promise<{ duplicate: boolean; ignored?: boolean; invoice?: BillingInvoice }> {
   const sub = params.subscription;
+
+  // Terminal subscriptions are never resurrected by a renewal webhook.
+  if (sub.status === 'cancelled' || sub.status === 'completed') {
+    return { duplicate: false, ignored: true };
+  }
+  // Live Paystack renewals must never bill a sandbox subscription as live revenue.
+  if (sub.mode !== 'live') {
+    return { duplicate: false, ignored: true };
+  }
+  const chargedCurrencyRaw = params.currency;
+  const chargedCurrency =
+    typeof chargedCurrencyRaw === 'string' ? chargedCurrencyRaw.trim().toUpperCase() : '';
+  if (!chargedCurrency || chargedCurrency !== String(sub.currency || '').trim().toUpperCase()) {
+    return { duplicate: false, ignored: true };
+  }
+  const chargedSubunit = params.amountSubunit;
+  if (chargedSubunit == null || !Number.isFinite(chargedSubunit) || chargedSubunit < 0) {
+    return { duplicate: false, ignored: true };
+  }
+
+  // Book the amount Paystack actually charged, converted back to USD.
+  const cfgRenewal = getPaystackConfig();
+  let chargedUsd: number;
+  try {
+    chargedUsd = paystackSubunitsToUsd(chargedSubunit, chargedCurrency, cfgRenewal.fxRates);
+  } catch {
+    return { duplicate: false, ignored: true };
+  }
+
+  // Keyed renewal dedupe: survives invoice-ring eviction and in-flight replays.
+  const refs = renewalRefStore(state);
+  const refKey = `renewal:${params.reference}`;
+  if (refs[refKey] && refs[refKey].status === 'processed') {
+    return { duplicate: true };
+  }
+  refs[refKey] = { status: 'processed', at: new Date().toISOString() };
+
   const existingInvoice = state.billingInvoices.find(
     (inv) => inv.paystackReference && inv.paystackReference === params.reference
   );
@@ -497,7 +557,13 @@ async function processSubscriptionRenewal(
   if (!plan) return { duplicate: false };
   const now = new Date().toISOString();
   const paidAt = params.paidAt || now;
-  const amountUsd = Math.round((sub.interval === 'annual' ? plan.annualPriceUsd : plan.monthlyPriceUsd) * 100) / 100;
+
+  // A zero charge on a paid plan is drift, not a free renewal: refuse it.
+  const catalogPrice = sub.interval === 'annual' ? plan.annualPriceUsd : plan.monthlyPriceUsd;
+  if (chargedUsd <= 0 && catalogPrice > 0) {
+    return { duplicate: false, ignored: true };
+  }
+
   const invoiceNumber = nextInvoiceNumber(state, 'INV');
   const invoice: BillingInvoice = {
     id: `binv-${crypto.randomBytes(4).toString('hex')}`,
@@ -507,15 +573,15 @@ async function processSubscriptionRenewal(
     planId: plan.id,
     subscriptionId: sub.id,
     status: 'paid',
-    currency: params.currency || sub.currency || 'USD',
-    amountUsd,
+    currency: chargedCurrency,
+    amountUsd: chargedUsd,
     taxUsd: 0,
-    totalUsd: amountUsd,
+    totalUsd: chargedUsd,
     paystackReference: params.reference,
     issuedAt: now,
     paidAt,
     lineItems: [
-      { label: `${plan.name} — ${sub.interval} renewal`, quantity: 1, unitUsd: amountUsd, amountUsd },
+      { label: `${plan.name} — ${sub.interval} renewal`, quantity: 1, unitUsd: chargedUsd, amountUsd: chargedUsd },
     ],
   };
   state.billingInvoices.unshift(invoice);
@@ -525,7 +591,7 @@ async function processSubscriptionRenewal(
     invoiceNumber,
     planId: plan.id,
     planName: plan.name,
-    amountUsd,
+    amountUsd: chargedUsd,
     interval: sub.interval,
     mode: params.mode,
     jurisdiction: 'Global',
@@ -533,31 +599,38 @@ async function processSubscriptionRenewal(
     reference: params.reference,
   });
   ledgerEntry.idempotencyKey = `billing:renewal:${params.reference}`;
-  const posted = postIdempotentLedgerEntries(state.ledger, [ledgerEntry]);
-  state.ledger = posted.ledger;
+  if (chargedUsd > 0) {
+    const posted = postIdempotentLedgerEntries(state.ledger, [ledgerEntry]);
+    state.ledger = posted.ledger;
+  }
 
   sub.status = 'active';
   sub.currentPeriodStart = paidAt;
   sub.currentPeriodEnd = computePeriodEnd(paidAt, sub.interval);
   sub.nextBillingAt = sub.currentPeriodEnd;
-  sub.cancelAtPeriodEnd = false;
+  // A scheduled cancellation is never silently cleared by a renewal webhook.
   sub.updatedAt = now;
   state.organization.plan = plan.name as MarketplaceState['organization']['plan'];
-  state.billing.verificationRunsRemaining += plan.includedVerificationRuns;
-  state.billing.apiCallsIncluded = plan.includedApiCalls;
-  state.billing.apiCallsUsed = 0;
-  state.billing.apiCallsBilledOverage = 0;
+
+  // Entitlements reset only at the period boundary; mid-period replays keep counters.
+  const periodEnded = !sub.currentPeriodEnd || paidAt >= sub.currentPeriodEnd;
+  if (periodEnded) {
+    state.billing.verificationRunsRemaining = plan.includedVerificationRuns;
+    state.billing.apiCallsIncluded = plan.includedApiCalls;
+    state.billing.apiCallsUsed = 0;
+    state.billing.apiCallsBilledOverage = 0;
+  }
 
   pushAudit(
     state,
     'Paystack Webhook',
     'billing.subscription_renewed',
     sub.id,
-    `${plan.name} renewed for $${amountUsd.toLocaleString()} (${params.reference}). Period ends ${sub.currentPeriodEnd}.`
+    `${plan.name} renewed for $${chargedUsd.toLocaleString()} (${params.reference}). Period ends ${sub.currentPeriodEnd}.`
   );
   pushNotification(state, {
     title: `Subscription renewed — ${plan.name}`,
-    body: `$${amountUsd.toLocaleString()} renews ${sub.planName} through ${sub.currentPeriodEnd.slice(0, 10)}.`,
+    body: `$${chargedUsd.toLocaleString()} renews ${sub.planName} through ${sub.currentPeriodEnd.slice(0, 10)}.`,
     category: 'payment',
     targetRoute: '/app/billing',
   });
@@ -567,10 +640,10 @@ async function processSubscriptionRenewal(
       to: recipientsFor(state, 'billing'),
       resourceId: params.reference,
       idempotencyKey: `billing:renewal:${params.reference}`,
-      data: { planName: plan.name, amount: amountUsd, periodEnd: sub.currentPeriodEnd.slice(0, 10), reference: params.reference },
+      data: { planName: plan.name, amount: chargedUsd, periodEnd: sub.currentPeriodEnd.slice(0, 10), reference: params.reference },
       details: [
         { label: 'Plan', value: plan.name },
-        { label: 'Amount charged', value: `$${amountUsd.toLocaleString()} ${params.currency}` },
+        { label: 'Amount charged', value: `${chargedUsd.toLocaleString()} USD charged in ${chargedCurrency}` },
         { label: 'Invoice', value: invoiceNumber },
         { label: 'New period ends', value: sub.currentPeriodEnd },
       ],
@@ -638,29 +711,39 @@ async function handlePaystackWebhookEvent(
           return { status: 'duplicate', note: `Transaction ${reference} was already finalised.` };
         }
         const expectedAmount = tx.paystackAmountSubunit;
-        const receivedAmount = Number(data.amount);
-        if (Number.isFinite(receivedAmount) && receivedAmount !== expectedAmount) {
-          return {
-            status: 'error',
-            note: `Amount mismatch for ${reference}: expected ${expectedAmount} subunit, received ${receivedAmount}.`,
-          };
+        const receivedAmountRaw = data.amount;
+        const receivedAmount = typeof receivedAmountRaw === 'number' ? receivedAmountRaw : Number(receivedAmountRaw);
+        if (!Number.isFinite(receivedAmount) || receivedAmount !== expectedAmount) {
+          // Fail loudly (retryable) so Paystack redelivers instead of orphaning a
+          // paid charge: a success whose amount is missing or drifts from the
+          // checkout must never finalise silently.
+          throw new Error(
+            `Amount mismatch for ${reference}: expected ${expectedAmount} subunit, received ${receivedAmountRaw === undefined || receivedAmountRaw === null ? 'missing' : receivedAmountRaw}.`
+          );
         }
-        const dataCurrency = String(data.currency || tx.currency).toUpperCase();
-        if (dataCurrency !== tx.currency.toUpperCase()) {
-          return {
-            status: 'error',
-            note: `Currency mismatch for ${reference}: expected ${tx.currency}, received ${dataCurrency}.`,
-          };
+        const dataCurrencyRaw = data.currency;
+        const dataCurrency =
+          typeof dataCurrencyRaw === 'string' ? dataCurrencyRaw.trim().toUpperCase() : '';
+        if (!dataCurrency || dataCurrency !== String(tx.currency || '').trim().toUpperCase()) {
+          throw new Error(
+            `Currency mismatch for ${reference}: expected ${tx.currency}, received ${typeof dataCurrencyRaw === 'string' && dataCurrencyRaw ? dataCurrencyRaw : 'missing'}.`
+          );
         }
         const planObj = data.plan as { plan_code?: string } | string | undefined;
         const planCode = typeof planObj === 'object' && planObj ? planObj.plan_code : undefined;
-        await finalizePaymentTransaction(state, tx, {
+        const finalized = await finalizePaymentTransaction(state, tx, {
           source: 'webhook',
           paidAt: typeof data.paid_at === 'string' ? data.paid_at : typeof data.paidAt === 'string' ? data.paidAt : undefined,
           channel: typeof data.channel === 'string' ? data.channel : undefined,
           paystackTransactionId: typeof data.id === 'number' ? data.id : undefined,
           paystackPlanCode: planCode,
         });
+        if (finalized.alreadyProcessed) {
+          return {
+            status: 'duplicate',
+            note: `Transaction ${reference} is already in a terminal state; no state mutation applied.`,
+          };
+        }
         pushNotification(state, {
           title: 'Payment confirmed via Paystack webhook',
           body: `Reference ${reference} was verified and reconciled from a signed Paystack webhook.`,
@@ -673,18 +756,26 @@ async function handlePaystackWebhookEvent(
       // Renewal charge for an existing Paystack subscription (no local checkout tx).
       const subscription = findSubscriptionForWebhook(state, data);
       if (subscription) {
+        if (subscription.mode !== 'live') {
+          return {
+            status: 'ignored',
+            note: `charge.success renewal refused: subscription ${subscription.id} is not live mode.`,
+          };
+        }
         const result = await processSubscriptionRenewal(state, {
           subscription,
           reference: reference || eventKey,
-          amountSubunit: Number(data.amount || 0),
-          currency: String(data.currency || subscription.currency || 'USD'),
+          amountSubunit: data.amount == null ? undefined : Number(data.amount),
+          currency: typeof data.currency === 'string' ? data.currency : undefined,
           paidAt: typeof data.paid_at === 'string' ? data.paid_at : undefined,
-          mode: 'live',
+          mode: subscription.mode,
         });
         return {
-          status: result.duplicate ? 'duplicate' : 'processed',
+          status: result.duplicate ? 'duplicate' : result.ignored ? 'ignored' : 'processed',
           note: result.duplicate
             ? `Renewal ${reference} already recorded.`
+            : result.ignored
+            ? `Renewal ${reference} refused for subscription ${subscription.id}.`
             : `Renewal charge ${reference} recorded for subscription ${subscription.id}.`,
         };
       }
@@ -765,17 +856,24 @@ async function handlePaystackWebhookEvent(
         return { status: 'ignored', note: `invoice.update did not match a local subscription (${subCode || 'no code'}).` };
       }
       const reference = String(inv.reference || inv.invoice_code || inv.id || eventKey);
+      if (sub.mode !== 'live') {
+        return { status: 'ignored', note: `invoice.update renewal refused: subscription ${sub.id} is not live mode.` };
+      }
       const result = await processSubscriptionRenewal(state, {
         subscription: sub,
         reference,
-        amountSubunit: Number(inv.amount || 0),
-        currency: String(inv.currency || sub.currency || 'USD'),
+        amountSubunit: inv.amount == null ? undefined : Number(inv.amount),
+        currency: typeof inv.currency === 'string' ? inv.currency : undefined,
         paidAt: typeof inv.paid_at === 'string' ? inv.paid_at : undefined,
-        mode: 'live',
+        mode: sub.mode,
       });
       return {
-        status: result.duplicate ? 'duplicate' : 'processed',
-        note: result.duplicate ? `Renewal ${reference} already recorded.` : `Renewal invoice ${reference} recorded for ${sub.id}.`,
+        status: result.duplicate ? 'duplicate' : result.ignored ? 'ignored' : 'processed',
+        note: result.duplicate
+          ? `Renewal ${reference} already recorded.`
+          : result.ignored
+          ? `Renewal ${reference} refused for subscription ${sub.id}.`
+          : `Renewal invoice ${reference} recorded for ${sub.id}.`,
       };
     }
 
@@ -888,26 +986,31 @@ async function handlePaystackWebhookEvent(
 function findSubscriptionForWebhook(state: MarketplaceState, data: Record<string, unknown>): Subscription | undefined {
   const subCode = String(data.subscription_code || '');
   if (subCode) {
-    const direct = state.subscriptions.find((s) => s.paystackSubscriptionCode && s.paystackSubscriptionCode === subCode);
+    // Exact code match only for live subscriptions that can still renew: a
+    // cancelled/completed subscription is never resurrected by a renewal event.
+    const direct = state.subscriptions.find(
+      (s) =>
+        s.paystackSubscriptionCode === subCode &&
+        s.mode === 'live' &&
+        (s.status === 'active' || s.status === 'past_due' || s.status === 'non_renewing')
+    );
     if (direct) return direct;
   }
   const planObj = data.plan as { plan_code?: string; planCode?: string } | string | undefined;
   const planCode =
     typeof planObj === 'object' && planObj ? String(planObj.plan_code || planObj.planCode || '') : typeof planObj === 'string' ? planObj : '';
   const candidates = state.subscriptions
-    .filter((s) => s.status === 'active' || s.status === 'past_due' || s.status === 'non_renewing')
+    .filter(
+      (s) =>
+        s.mode === 'live' &&
+        (s.status === 'active' || s.status === 'past_due' || s.status === 'non_renewing')
+    )
     .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
   if (planCode) {
-    return (
-      candidates.find((s) => s.paystackSubscriptionCode === subCode && subCode) ||
-      candidates.find((s) => s.paystackPlanCode === planCode) ||
-      candidates.find((s) => {
-        const p = getBillingPlan(s.planId);
-        return p?.id === planCode;
-      })
-    );
+    return candidates.find((s) => s.paystackPlanCode === planCode);
   }
-  return candidates.find((s) => !s.paystackPlanCode && s.status === 'active') || candidates[0];
+  // An unmatchable renewal is ignored rather than guessed onto an arbitrary subscription.
+  return undefined;
 }
 
 export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers) {
@@ -1115,6 +1218,16 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
           saveState(state);
           return sendError(res, 409, 'Paystack verification amount did not match the checkout amount.', 'AMOUNT_MISMATCH');
         }
+        const verifiedCurrency = String(verified.currency || '').trim().toUpperCase();
+        const txCurrency = String(tx.currency || '').trim().toUpperCase();
+        if (!verifiedCurrency || verifiedCurrency !== txCurrency) {
+          tx.verificationStatus = 'failed';
+          tx.status = 'failed';
+          tx.updatedAt = now;
+          pushAudit(state, 'Paystack Verify', 'billing.verify_currency_mismatch', tx.reference, `Currency mismatch: expected ${txCurrency}, got ${verifiedCurrency || 'missing'}.`, 'denied');
+          saveState(state);
+          return sendError(res, 409, 'Paystack verification currency did not match the checkout currency.', 'CURRENCY_MISMATCH');
+        }
         const planObj = verified.plan as { plan_code?: string } | string | null | undefined;
         const planCode = typeof planObj === 'object' && planObj ? planObj.plan_code : undefined;
         const result = await finalizePaymentTransaction(state, tx, {
@@ -1164,10 +1277,16 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
       return sendError(res, 403, 'The simulator is only available for Test Mode transactions while Paystack live mode is disabled.', 'TEST_MODE_ONLY');
     }
     if (tx.status === 'success') return res.json({ transaction: tx, alreadyProcessed: true });
+    if (tx.status === 'failed' || tx.status === 'abandoned' || tx.status === 'reversed') {
+      return sendError(res, 409, 'This transaction already ended in a terminal state and cannot be simulated.', 'TERMINAL_TRANSACTION');
+    }
 
     const schema = z.object({ outcome: z.enum(['success', 'failed']).default('success') });
     const parsed = schema.safeParse(req.body || {});
-    const outcome = parsed.success ? parsed.data.outcome : 'success';
+    if (!parsed.success) {
+      return sendError(res, 400, 'Invalid simulate outcome; use "success" or "failed".', 'VALIDATION_ERROR');
+    }
+    const outcome = parsed.data.outcome;
     const now = new Date().toISOString();
 
     if (outcome === 'failed') {
@@ -1293,34 +1412,73 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
       data.id ?? data.reference ?? data.subscription_code ?? data.invoice_code ?? data.transfer_code ?? crypto.createHash('sha1').update(rawBody).digest('hex').slice(0, 16)
     )}`;
 
-    // Resolve the owning tenant from the referenced checkout transaction,
-    // subscription or invoice so multi-tenant webhooks never touch the wrong org.
+    // Resolve the owning tenant from exact ids (top-level and nested subscription
+    // objects) so multi-tenant webhooks never touch the wrong org; substring
+    // matching across tenants is gone.
     const reference = typeof data.reference === 'string' ? data.reference : '';
-    const subCode = typeof data.subscription_code === 'string' ? data.subscription_code : '';
     const transferCode = typeof data.transfer_code === 'string' ? data.transfer_code : '';
-    let tenantId = 'org-meridian';
+    const subCodes: string[] = [];
+    const collectSubCode = (value: unknown): void => {
+      if (typeof value === 'string') {
+        if (value) subCodes.push(value);
+      } else if (value && typeof value === 'object') {
+        const o = value as Record<string, unknown>;
+        collectSubCode(o.subscription_code);
+      }
+    };
+    collectSubCode(data.subscription_code);
+    collectSubCode(data.subscription);
+    const invoiceObj = data.invoice as Record<string, unknown> | undefined;
+    if (invoiceObj) collectSubCode(invoiceObj.subscription);
+    const planObj = data.plan as Record<string, unknown> | string | undefined;
+    const planCode =
+      planObj && typeof planObj === 'object'
+        ? String((planObj as Record<string, unknown>).plan_code || '')
+        : typeof planObj === 'string'
+        ? planObj
+        : '';
+    let tenantId: string | null = null;
     for (const entry of listTenantStates()) {
       const s = entry.state;
+      const subCodeHit = subCodes.some((sc) => s.subscriptions.some((x) => x.paystackSubscriptionCode === sc));
+      const planCodeHit =
+        planCode !== '' &&
+        (s.subscriptions.some((x) => x.paystackPlanCode === planCode) ||
+          Object.values(s.billing.paystackPlanCodes).some((v) => v.code === planCode));
+      const payoutHit =
+        (reference && s.payoutRecords.some((p) => p.id === reference || p.providerReference === reference)) ||
+        (transferCode && s.payoutRecords.some((p) => p.providerTransferCode === transferCode));
+      const eventHit = s.paymentWebhookEvents.some((e) => e.eventKey === eventKey);
       if (
         (reference && s.paymentTransactions.some((t) => t.reference === reference)) ||
-        (subCode && s.subscriptions.some((x) => x.paystackSubscriptionCode === subCode)) ||
-        (subCode && s.paymentWebhookEvents.some((e) => e.eventKey.includes(subCode))) ||
-        ((reference || transferCode) &&
-          s.payoutRecords.some(
-            (p) =>
-              (reference && (p.id === reference || p.providerReference === reference)) ||
-              (transferCode && p.providerTransferCode === transferCode)
-          ))
+        subCodeHit ||
+        planCodeHit ||
+        payoutHit ||
+        eventHit
       ) {
         tenantId = entry.tenantId;
         break;
       }
     }
+    if (!tenantId) {
+      const tenants = listTenantStates();
+      if (tenants.length === 1) {
+        tenantId = tenants[0].tenantId;
+      } else if (eventType === 'subscription.create' || eventType === 'invoice.create' || eventType === 'subscription.not_renew' || eventType === 'subscription.disable') {
+        // Lifecycle linking events carry no money and identify themselves by
+        // subscription_code in later events; route them to the primary tenant
+        // instead of 404-ing provider callbacks. Charged events stay exact-only.
+        tenantId = DEFAULT_TENANT_ID;
+      } else {
+        return sendError(res, 404, 'Webhook owner tenant could not be resolved from exact ids.', 'UNRESOLVED_TENANT');
+      }
+    }
 
     await runWithContext({ tenantId, authType: 'system' }, async () => {
       const state = loadState(tenantId);
-      const duplicate = state.paymentWebhookEvents.find((e) => e.eventKey === eventKey && e.status === 'processed');
-      if (duplicate) {
+      const dedupe = webhookDedupeStore(state);
+      const prior = dedupe[eventKey];
+      if (prior && (prior.status === 'processed' || prior.inFlight)) {
         recordWebhookEvent(state, {
           provider: 'paystack',
           eventType,
@@ -1334,6 +1492,7 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
         res.status(200).json({ received: true, duplicate: true, status: 'duplicate' });
         return;
       }
+      dedupe[eventKey] = { status: 'processing', inFlight: true, at: new Date().toISOString() };
 
       try {
         const result = await handlePaystackWebhookEvent(state, eventType, data, eventKey);
@@ -1346,6 +1505,12 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
           status: result.status,
           note: result.note,
         });
+        const dedupeRow = dedupe[eventKey];
+        if (dedupeRow) {
+          dedupeRow.inFlight = false;
+          dedupeRow.status = result.status;
+          dedupeRow.at = new Date().toISOString();
+        }
         saveState(state, tenantId);
         if (result.status === 'processed') {
           broadcastEvent({ type: 'billing.webhook_processed', summary: `${eventType} processed`, timestamp: new Date().toISOString() });
@@ -1363,6 +1528,12 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
           note: message.slice(0, 300),
         });
         pushAudit(state, 'Paystack Webhook', 'webhook.paystack_error', eventKey, `Failed to process ${eventType}: ${message.slice(0, 200)}`, 'flagged');
+        const dedupeRow = dedupe[eventKey];
+        if (dedupeRow) {
+          dedupeRow.inFlight = false;
+          dedupeRow.status = 'error';
+          dedupeRow.at = new Date().toISOString();
+        }
         saveState(state, tenantId);
         sendError(res, 500, 'Webhook processing failed; Paystack will retry.', 'WEBHOOK_PROCESSING_ERROR');
       }

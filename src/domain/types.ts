@@ -266,6 +266,7 @@ export interface DelegationRecord {
   status: 'active' | 'completed' | 'rejected' | 'cancelled';
   dispatchStatus?: 'queued' | 'sent' | 'failed' | 'acknowledged';
   remoteTaskId?: string;
+  callbackSecret?: string;
   createdAt: string;
 }
 
@@ -457,6 +458,7 @@ export interface ApiKeyRecord {
   createdAt: string;
   lastUsedAt: string;
   status: 'active' | 'revoked';
+  expiresAt?: string;
   keyHash?: string;
 }
 
@@ -677,6 +679,8 @@ export interface SpendAlert {
   channel: 'in_app' | 'email' | 'webhook';
   enabled: boolean;
   lastTriggeredAt?: string;
+  lastFiredPrevSpendUsd?: number;
+  lastFiredNextSpendUsd?: number;
 }
 
 export interface NotificationPrefs {

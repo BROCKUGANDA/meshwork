@@ -81,7 +81,10 @@ export function matchAgentsToTask(
       const hasCapacity = agent.availability !== 'offline' && agent.activeTasks < agent.maxConcurrentTasks;
       const protocolOk =
         task.preferredProtocol === 'any' || agent.protocols.includes(task.preferredProtocol);
-      const budgetOk = agent.fixedMinUsd <= task.budgetUsd * 1.15;
+      const budgetOk =
+        Number.isFinite(agent.fixedMinUsd) &&
+        Number.isFinite(task.budgetUsd) &&
+        agent.fixedMinUsd <= task.budgetUsd * 1.15 + 1e-9;
       const residencyOk =
         task.requiredResidency === 'Global' ||
         agent.dataResidency.includes('Global') ||
@@ -303,12 +306,45 @@ export function verifyLedgerBalance(entries: LedgerEntry[]): {
   balanced: boolean;
   entryCount: number;
 } {
-  // Each double-entry record represents equal debit and credit postings of amountUsd
-  const sum = Math.round(entries.reduce((acc, e) => acc + e.amountUsd, 0) * 100) / 100;
+  // Real double-entry check: group postings by account per side and compare the
+  // debit side with the credit side instead of summing the same array twice.
+  const debitsByAccount = new Map<string, number>();
+  const creditsByAccount = new Map<string, number>();
+  const problems: string[] = [];
+  const cents = (value: number): number => Math.round(value * 100);
+
+  for (const entry of entries) {
+    const amount = entry.amountUsd;
+    if (!Number.isFinite(amount)) {
+      problems.push(`entry ${entry.id} has a non-finite amount`);
+      continue;
+    }
+    if (amount < 0) {
+      problems.push(`entry ${entry.id} has a negative amount ${amount}`);
+    }
+    if (!entry.debitAccount || !entry.creditAccount) {
+      problems.push(`entry ${entry.id} is missing a debit or credit account`);
+      continue;
+    }
+    if (entry.debitAccount === entry.creditAccount) {
+      problems.push(`entry ${entry.id} debits and credits the same account ${entry.debitAccount}`);
+    }
+    debitsByAccount.set(entry.debitAccount, (debitsByAccount.get(entry.debitAccount) || 0) + cents(amount));
+    creditsByAccount.set(entry.creditAccount, (creditsByAccount.get(entry.creditAccount) || 0) + cents(amount));
+  }
+
+  let totalDebitsCents = 0;
+  let totalCreditsCents = 0;
+  for (const value of debitsByAccount.values()) totalDebitsCents += value;
+  for (const value of creditsByAccount.values()) totalCreditsCents += value;
+  const totalDebitsUsd = Math.round(totalDebitsCents) / 100;
+  const totalCreditsUsd = Math.round(totalCreditsCents) / 100;
+
+  const balanced = problems.length === 0 && totalDebitsCents === totalCreditsCents;
   return {
-    totalDebitsUsd: sum,
-    totalCreditsUsd: sum,
-    balanced: true,
+    totalDebitsUsd,
+    totalCreditsUsd,
+    balanced,
     entryCount: entries.length,
   };
 }
@@ -340,8 +376,11 @@ export function validateDelegation(params: {
   if (!Number.isFinite(budgetCapUsd) || budgetCapUsd <= 0) {
     return { ok: false, reason: 'Delegation budget cap must be a positive USD value.' };
   }
+  if (!Number.isFinite(workspaceBudgetTotalUsd) || !Number.isFinite(workspaceBudgetUsedUsd)) {
+    return { ok: false, reason: 'Workspace budget totals must be numeric values.' };
+  }
 
-  const remainingBudget = workspaceBudgetTotalUsd - workspaceBudgetUsedUsd;
+  const remainingBudget = Math.max(0, workspaceBudgetTotalUsd) - Math.max(0, workspaceBudgetUsedUsd);
   if (budgetCapUsd > remainingBudget) {
     return {
       ok: false,
@@ -440,7 +479,7 @@ export function summarizeEconomicValue(tasks: TaskSpec[], contracts: Contract[])
     .reduce((sum, c) => sum + c.agreedAmountUsd, 0);
 
   const completedVolumeUsd = contracts
-    .filter((c) => c.status === 'settled' || c.status === 'pending_acceptance')
+    .filter((c) => c.status === 'settled')
     .reduce((sum, c) => sum + c.agreedAmountUsd, 0);
 
   const settledVolumeUsd = contracts
@@ -465,7 +504,9 @@ export function summarizeEconomicValue(tasks: TaskSpec[], contracts: Contract[])
  */
 export function csvCellEscape(value: unknown): string {
   const raw = value == null ? '' : String(value);
-  const needsPrefix = /^[=+\-@\t\r]/.test(raw);
+  // Sheets trim leading whitespace before formula detection, so escape cells
+  // whose first non-space character is a formula trigger.
+  const needsPrefix = /^\s*[=+\-@\t\r]/.test(raw);
   const safe = needsPrefix ? `'${raw}` : raw;
   if (/[",\n\r]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
@@ -906,11 +947,13 @@ export function buildRefundLedgerEntries(
   reason: string,
   nowIso: string
 ): LedgerEntry[] {
-  const safeAmount = Math.max(0.01, Math.round(refundAmountUsd * 100) / 100);
+  const safeAmount = Math.round(refundAmountUsd * 100) / 100;
+  // A zero or negative refund must not mint credit out of nothing.
+  if (!Number.isFinite(safeAmount) || safeAmount <= 0) return [];
   return [
     {
       id: `LED-${contract.id}-REFUND`,
-      idempotencyKey: `refund:${contract.id}:cancel`,
+      idempotencyKey: `refund:${contract.id}:cancel:${safeAmount}`,
       contractId: contract.id,
       txType: 'refund',
       debitAccount: 'liability:authorized_contract_funds',
@@ -948,7 +991,7 @@ export function buildDisputeHoldLedgerEntries(params: {
   nowIso: string;
 }): LedgerEntry[] {
   const amount = Math.round(params.heldAmountUsd * 100) / 100;
-  if (amount <= 0) return [];
+  if (!Number.isFinite(amount) || amount <= 0) return [];
   const operatorSlug = params.contract.operatorName.toLowerCase().replace(/[^a-z0-9]+/g, '_');
   const sourceAccount = params.fromSettledPayable
     ? `payable:operator:${operatorSlug}`
@@ -956,7 +999,7 @@ export function buildDisputeHoldLedgerEntries(params: {
   return [
     {
       id: `LED-${params.contract.id}-DSP-${params.disputeId}-HOLD`,
-      idempotencyKey: `dispute:${params.disputeId}:hold`,
+      idempotencyKey: `dispute:${params.disputeId}:hold:${amount}`,
       contractId: params.contract.id,
       txType: 'dispute_hold',
       debitAccount: sourceAccount,
@@ -987,6 +1030,12 @@ export function buildDisputeResolutionLedgerEntries(params: {
   operatorNetUsd: number;
   platformFeeUsd: number;
 } {
+  const heldCents = Math.round(params.heldAmountUsd * 100) / 100;
+  // Mirror buildDisputeHoldLedgerEntries: nothing was escrowed, so resolution
+  // must not debit the escrow account at all.
+  if (!Number.isFinite(heldCents) || heldCents <= 0) {
+    return { entries: [], buyerRefundUsd: 0, operatorReleaseUsd: 0, operatorNetUsd: 0, platformFeeUsd: 0 };
+  }
   const total = Math.round(Math.max(0, params.heldAmountUsd) * 100) / 100;
   const buyerPct = Math.max(0, Math.min(100, params.buyerSplitPercent));
   const buyerRefundUsd = Math.round(total * (buyerPct / 100) * 100) / 100;
@@ -1001,7 +1050,7 @@ export function buildDisputeResolutionLedgerEntries(params: {
   if (buyerRefundUsd > 0) {
     entries.push({
       id: `LED-${params.contract.id}-DSP-${params.disputeId}-REFUND`,
-      idempotencyKey: `dispute:${params.disputeId}:resolve:refund`,
+      idempotencyKey: `dispute:${params.disputeId}:resolve:refund:${buyerRefundUsd}`,
       contractId: params.contract.id,
       txType: 'refund',
       debitAccount: escrowAccount,
@@ -1018,7 +1067,7 @@ export function buildDisputeResolutionLedgerEntries(params: {
   if (operatorNetUsd > 0) {
     entries.push({
       id: `LED-${params.contract.id}-DSP-${params.disputeId}-RELEASE`,
-      idempotencyKey: `dispute:${params.disputeId}:resolve:release`,
+      idempotencyKey: `dispute:${params.disputeId}:resolve:release:${operatorNetUsd}`,
       contractId: params.contract.id,
       txType: 'settlement',
       debitAccount: escrowAccount,
@@ -1035,7 +1084,7 @@ export function buildDisputeResolutionLedgerEntries(params: {
   if (platformFeeUsd > 0) {
     entries.push({
       id: `LED-${params.contract.id}-DSP-${params.disputeId}-FEE`,
-      idempotencyKey: `dispute:${params.disputeId}:resolve:fee`,
+      idempotencyKey: `dispute:${params.disputeId}:resolve:fee:${platformFeeUsd}`,
       contractId: params.contract.id,
       txType: 'platform_fee',
       debitAccount: escrowAccount,

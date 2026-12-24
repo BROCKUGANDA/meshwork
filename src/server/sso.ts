@@ -14,7 +14,10 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import {
   AuthError,
   consumeOidcState,
+  extractSessionToken,
+  getSessionByToken,
   provisionSsoUser,
+  resolveRequestSession,
   saveOidcState,
   setSessionCookie,
 } from './auth';
@@ -50,11 +53,16 @@ export function ssoConfiguration() {
   };
 }
 
+function normalizeIssuer(raw: string): string {
+  return (raw || '').trim().replace(/\/+$/, '');
+}
+
 async function getDiscovery(issuer: string): Promise<OidcDiscovery> {
-  if (discoveryCache && discoveryCache.issuer === issuer && Date.now() - discoveryCache.fetchedAt < 10 * 60_000) {
+  const normalized = normalizeIssuer(issuer);
+  if (discoveryCache && normalizeIssuer(discoveryCache.issuer) === normalized && Date.now() - discoveryCache.fetchedAt < 10 * 60_000) {
     return discoveryCache.discovery;
   }
-  const res = await fetch(`${issuer}/.well-known/openid-configuration`, {
+  const res = await fetch(`${normalized}/.well-known/openid-configuration`, {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(10_000),
   });
@@ -63,7 +71,12 @@ async function getDiscovery(issuer: string): Promise<OidcDiscovery> {
   if (!discovery.authorization_endpoint || !discovery.token_endpoint || !discovery.jwks_uri) {
     throw new Error('OIDC discovery document is missing required endpoints.');
   }
-  discoveryCache = { issuer, discovery, fetchedAt: Date.now() };
+  // F18: the discovery document's issuer must match the configured issuer, and
+  // tokens are verified against the configured issuer, not the document's.
+  if (normalizeIssuer(discovery.issuer) !== normalized) {
+    throw new Error('OIDC discovery issuer does not match the configured issuer.');
+  }
+  discoveryCache = { issuer: normalized, discovery, fetchedAt: Date.now() };
   return discovery;
 }
 
@@ -99,7 +112,10 @@ export function registerSsoRoutes(app: Express, helpers: { sendError: (res: Resp
       const codeVerifier = base64url(crypto.randomBytes(48));
       const codeChallenge = base64url(crypto.createHash('sha256').update(codeVerifier).digest());
       const redirectTo = safeRedirectTarget(typeof req.query.redirect === 'string' ? req.query.redirect : undefined);
-      await saveOidcState({ state, nonce, codeVerifier, redirectTo });
+      const startToken = extractSessionToken(req);
+      const startCtx = startToken ? await getSessionByToken(startToken) : null;
+      const binding = startCtx ? startCtx.sessionHash : null;
+      await saveOidcState({ state, nonce, codeVerifier, redirectTo, binding });
       const authorize = new URL(discovery.authorization_endpoint);
       authorize.searchParams.set('response_type', 'code');
       authorize.searchParams.set('client_id', cfg.clientId);
@@ -119,14 +135,22 @@ export function registerSsoRoutes(app: Express, helpers: { sendError: (res: Resp
   app.get('/api/v1/auth/sso/callback', async (req: Request, res: Response) => {
     const cfg = ssoConfiguration();
     if (!cfg.configured) return helpers.sendError(res, 503, 'Single sign-on is not configured for this deployment.', 'SSO_NOT_CONFIGURED');
-    const code = typeof req.query.code === 'string' ? req.query.code : '';
-    const state = typeof req.query.state === 'string' ? req.query.state : '';
-    const error = typeof req.query.error === 'string' ? req.query.error : '';
+    const q = (req.query || {}) as Record<string, unknown>;
+    const body = (req.body || {}) as Record<string, unknown>;
+    const firstString = (a: unknown, b: unknown): string => (typeof a === 'string' && a ? a : typeof b === 'string' ? b : '');
+    const code = firstString(q.code, body.code);
+    const state = firstString(q.state, body.state);
+    const error = firstString(q.error, body.error);
     if (error) return res.redirect(`/login?sso_error=${encodeURIComponent(error)}`);
     if (!code || !state) return res.redirect('/login?sso_error=Missing%20authorization%20code');
     try {
       const saved = await consumeOidcState(state);
       if (!saved) throw new Error('SSO state is invalid or expired. Please try again.');
+      const current = await resolveRequestSession(req);
+      const currentBinding = current.ctx ? current.ctx.sessionHash : null;
+      if (saved.binding !== currentBinding) {
+        throw new Error('SSO state is not bound to this browser session. Please try signing in again.');
+      }
       const discovery = await getDiscovery(cfg.issuer);
       const form = new URLSearchParams({
         grant_type: 'authorization_code',
@@ -148,17 +172,33 @@ export function registerSsoRoutes(app: Express, helpers: { sendError: (res: Resp
       }
       const jwks = getJwks(discovery.jwks_uri);
       const { payload } = await jwtVerify(tokenJson.id_token, jwks, {
-        issuer: discovery.issuer,
+        issuer: normalizeIssuer(cfg.issuer),
         audience: cfg.clientId,
+        algorithms: ['RS256', 'ES256'],
+        requiredClaims: ['exp', 'sub'],
+        clockTolerance: 30,
+        maxTokenAge: 3600,
       });
-      if (typeof payload.nonce === 'string' && payload.nonce !== saved.nonce) {
+      if (payload.nonce !== saved.nonce) {
         throw new Error('SSO nonce mismatch. Please try signing in again.');
       }
       const email = typeof payload.email === 'string' ? payload.email : '';
       if (!email) throw new Error('SSO provider did not return an email address.');
+      if (payload.email_verified !== true && (process.env.SSO_ALLOW_UNVERIFIED_EMAIL || '').toLowerCase() !== 'true') {
+        throw new Error('SSO provider email is not verified. Sign in with a verified email address.');
+      }
       const name = typeof payload.name === 'string' ? payload.name : typeof payload.preferred_username === 'string' ? payload.preferred_username : email;
       const org = typeof payload.org === 'string' ? payload.org : typeof payload.organization === 'string' ? payload.organization : undefined;
-      const session = await provisionSsoUser({ email, name, subject: String(payload.sub || email), organizationName: org, userAgent: req.header('user-agent') });
+      const subject = typeof payload.sub === 'string' && payload.sub ? payload.sub : null;
+      if (!subject) throw new Error('SSO provider did not return a subject identifier.');
+      const session = await provisionSsoUser({
+        email,
+        name,
+        subject,
+        issuer: normalizeIssuer(cfg.issuer),
+        organizationName: org,
+        userAgent: req.header('user-agent'),
+      });
       setSessionCookie(res, session.token, session.expiresAt);
       res.redirect(safeRedirectTarget(saved.redirectTo));
     } catch (err) {

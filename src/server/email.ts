@@ -1221,12 +1221,20 @@ export async function dispatchEmail(state: MarketplaceState, input: DispatchEmai
     input.idempotencyKey ||
     `${input.eventType}:${input.resourceId || 'event'}:${crypto.randomBytes(4).toString('hex')}`;
 
-  const existing = state.emailOutbox.find((m) => m.idempotencyKey === idempotencyKey);
+  const rendered = renderThemedEmail(input);
+  // Dedupe only fires for the same logical event: same key AND same event type,
+  // resource and rendered subject. Millisecond-granular caller keys
+  // (org:policy:${Date.now()}) must never swallow a distinct same-millisecond event.
+  const existing = state.emailOutbox.find(
+    (m) =>
+      m.idempotencyKey === idempotencyKey &&
+      m.eventType === input.eventType &&
+      m.resourceId === input.resourceId &&
+      m.subject === rendered.subject
+  );
   if (existing && (existing.status === 'sent' || existing.status === 'simulated')) {
     return existing;
   }
-
-  const rendered = renderThemedEmail(input);
   const from = input.from || getFromAddress();
   const prefKey = templatePrefKey(input.eventType);
   const preferenceDisabled = Boolean(prefKey && state.notificationPrefs[prefKey] === false);

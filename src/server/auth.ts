@@ -14,7 +14,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
-import { isPgEnabled, query } from './db';
+import { isPgEnabled, query, withTransaction } from './db';
 import {
   DEFAULT_TENANT_ID,
   createTenantState,
@@ -129,6 +129,13 @@ export function verifyPassword(password: string, stored: string | null | undefin
   }
 }
 
+let equalizerHash: string | null = null;
+function timingEqualizer(password: string): boolean {
+  // Burn the same scrypt work for unknown accounts so existence is not a timing oracle.
+  if (!equalizerHash) equalizerHash = hashPassword('meshwork-timing-equalizer');
+  return verifyPassword(password, equalizerHash);
+}
+
 export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
@@ -140,7 +147,8 @@ interface LocalAuthData {
   tenants: AuthTenant[];
   memberships: AuthMembership[];
   sessions: Array<{ tokenHash: string; userId: string; tenantId: string; expiresAt: string; createdAt: string; userAgent?: string }>;
-  oidcStates: Array<{ state: string; nonce: string; codeVerifier: string; redirectTo: string; createdAt: string }>;
+  oidcStates: Array<{ state: string; nonce: string; codeVerifier: string; redirectTo: string; createdAt: string; binding?: string | null }>;
+  ssoIdentities: Array<{ issuer: string; subject: string; userId: string }>;
 }
 
 let localAuth: LocalAuthData | null = null;
@@ -150,11 +158,12 @@ function loadLocalAuth(): LocalAuthData {
   try {
     if (fs.existsSync(AUTH_FILE)) {
       localAuth = JSON.parse(fs.readFileSync(AUTH_FILE, 'utf-8')) as LocalAuthData;
+      if (!Array.isArray(localAuth.ssoIdentities)) localAuth.ssoIdentities = [];
     } else {
-      localAuth = { users: [], tenants: [], memberships: [], sessions: [], oidcStates: [] };
+      localAuth = { users: [], tenants: [], memberships: [], sessions: [], oidcStates: [], ssoIdentities: [] };
     }
   } catch {
-    localAuth = { users: [], tenants: [], memberships: [], sessions: [], oidcStates: [] };
+    localAuth = { users: [], tenants: [], memberships: [], sessions: [], oidcStates: [], ssoIdentities: [] };
   }
   return localAuth;
 }
@@ -211,18 +220,29 @@ async function createUserRecord(params: {
 }): Promise<AuthUser & { password_hash: string | null }> {
   const id = newId('usr');
   const createdAt = new Date().toISOString();
+  const email = normalizeEmail(params.email);
   if (isPgEnabled()) {
-    await query(`INSERT INTO meshwork_users (id, email, name, password_hash, created_at) VALUES ($1,$2,$3,$4,$5)`, [
-      id,
-      normalizeEmail(params.email),
-      params.name.trim(),
-      params.passwordHash,
-      createdAt,
-    ]);
-    return { id, email: normalizeEmail(params.email), name: params.name.trim(), createdAt, password_hash: params.passwordHash };
+    try {
+      await query(`INSERT INTO meshwork_users (id, email, name, password_hash, created_at) VALUES ($1,$2,$3,$4,$5)`, [
+        id,
+        email,
+        params.name.trim(),
+        params.passwordHash,
+        createdAt,
+      ]);
+    } catch (err: any) {
+      if (err && (err.code === '23505' || String(err.message || '').includes('unique constraint'))) {
+        throw new AuthError('An account with this email already exists. Sign in instead.', 409, 'EMAIL_EXISTS');
+      }
+      throw err;
+    }
+    return { id, email, name: params.name.trim(), createdAt, password_hash: params.passwordHash };
   }
-  const user = { id, email: normalizeEmail(params.email), name: params.name.trim(), password_hash: params.passwordHash, createdAt };
-  loadLocalAuth().users.push(user);
+  const data = loadLocalAuth();
+  const taken = data.users.some((u) => u.email.toLowerCase() === email.toLowerCase());
+  if (taken) throw new AuthError('An account with this email already exists. Sign in instead.', 409, 'EMAIL_EXISTS');
+  const user = { id, email, name: params.name.trim(), password_hash: params.passwordHash, createdAt };
+  data.users.push(user);
   saveLocalAuth();
   return { id, email: user.email, name: user.name, createdAt, password_hash: user.password_hash };
 }
@@ -406,6 +426,31 @@ async function findSessionContext(tokenHash: string): Promise<AuthContext | null
   };
 }
 
+const SESSION_INACTIVITY_MS = 30 * 60 * 1000;
+
+export async function touchSession(tokenHash: string): Promise<void> {
+  // Sliding inactivity re-auth: extend only up to the absolute SESSION_TTL_MS
+  // cap measured from creation, so an idle session dies even with a live cookie.
+  if (isPgEnabled()) {
+    await query(
+      `UPDATE meshwork_sessions
+          SET expires_at = LEAST(created_at + interval '7 days', now() + interval '30 minutes')
+        WHERE token_hash = $1 AND expires_at > now()`,
+      [tokenHash]
+    );
+    return;
+  }
+  const data = loadLocalAuth();
+  const session = data.sessions.find((s) => s.tokenHash === tokenHash);
+  if (!session) return;
+  const created = session.createdAt ? new Date(session.createdAt).getTime() : Date.now();
+  const absoluteCap = new Date(created + SESSION_TTL_MS).getTime();
+  const sliding = Date.now() + SESSION_INACTIVITY_MS;
+  const next = Math.min(absoluteCap, sliding);
+  session.expiresAt = new Date(next).toISOString();
+  saveLocalAuth();
+}
+
 async function deleteSessionByHash(tokenHash: string): Promise<void> {
   if (isPgEnabled()) {
     await query(`DELETE FROM meshwork_sessions WHERE token_hash = $1`, [tokenHash]);
@@ -433,17 +478,62 @@ function demoUserName(): string {
   return process.env.DEMO_LOGIN_NAME || 'Claire Bennett';
 }
 
+async function findDemoSeatUser(): Promise<AuthUser | null> {
+  if (isPgEnabled()) {
+    const res = await query<{ user_id: string }>(
+      `SELECT user_id FROM meshwork_memberships WHERE tenant_id = $1 AND department = 'Platform Architecture' LIMIT 1`,
+      [DEFAULT_TENANT_ID]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return findUserById(row.user_id);
+  }
+  const data = loadLocalAuth();
+  const membership = data.memberships.find((m) => m.tenantId === DEFAULT_TENANT_ID && m.department === 'Platform Architecture');
+  if (!membership) return null;
+  return findUserById(membership.userId);
+}
+
+async function setUserPasswordHash(userId: string, hash: string | null): Promise<void> {
+  if (isPgEnabled()) {
+    await query(`UPDATE meshwork_users SET password_hash = $1 WHERE id = $2`, [hash, userId]);
+    return;
+  }
+  const local = loadLocalAuth().users.find((u) => u.id === userId);
+  if (local) {
+    local.password_hash = hash;
+    saveLocalAuth();
+  }
+}
+
+async function disableUserPassword(userId: string): Promise<void> {
+  await setUserPasswordHash(userId, null);
+  await revokeAllSessionsForUser(userId);
+}
+
 export async function initAuth(): Promise<void> {
   if (isPgEnabled()) {
     await query(`DELETE FROM meshwork_sessions WHERE expires_at <= now()`);
     await query(`DELETE FROM meshwork_oidc_states WHERE created_at < now() - interval '15 minutes'`);
+    await query(`ALTER TABLE meshwork_oidc_states ADD COLUMN IF NOT EXISTS binding text`).catch(() => undefined);
+    await query(`CREATE TABLE IF NOT EXISTS meshwork_sso_identities (
+      issuer text NOT NULL,
+      subject text NOT NULL,
+      user_id text NOT NULL REFERENCES meshwork_users(id) ON DELETE CASCADE,
+      created_at timestamptz NOT NULL DEFAULT now(),
+      PRIMARY KEY (issuer, subject)
+    )`).catch(() => undefined);
+    await query(`CREATE INDEX IF NOT EXISTS idx_meshwork_sso_identities_user ON meshwork_sso_identities(user_id)`).catch(() => undefined);
   } else {
     const data = loadLocalAuth();
     data.sessions = data.sessions.filter((s) => new Date(s.expiresAt).getTime() > Date.now());
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    data.oidcStates = data.oidcStates.filter((s) => new Date(s.createdAt).getTime() > cutoff);
     saveLocalAuth();
   }
   // Ensure the default demo organization + owner account exist.
   const defaults = demoCredentials();
+  const enabled = isDemoLoginEnabled();
   const state = loadState(DEFAULT_TENANT_ID);
   const existingTenant = await getTenantRecord(DEFAULT_TENANT_ID);
   if (!existingTenant) {
@@ -454,34 +544,46 @@ export async function initAuth(): Promise<void> {
       billingEmail: state.organization.billingEmail || defaults.email,
     });
   }
+  // DEMO_LOGIN_EMAIL rotation: the previous demo email holder (the Owner seat
+  // on the demo org) must lose its credential instead of staying loginable.
   let demoUser = await findUserByEmail(defaults.email);
+  const seatUser = await findDemoSeatUser();
+  if (!demoUser && seatUser) {
+    // DEMO_LOGIN_EMAIL rotated: the previous demo email holder keeps its row
+    // but its credential dies so the old email can never sign in again.
+    await disableUserPassword(seatUser.id);
+  }
+  const isSeatUser = Boolean(demoUser && seatUser && demoUser.id === seatUser.id);
+  let createdFresh = false;
   if (!demoUser) {
     demoUser = await createUserRecord({
       name: demoUserName(),
       email: defaults.email,
-      passwordHash: hashPassword(defaults.password),
+      passwordHash: enabled ? hashPassword(defaults.password) : null,
     });
-  } else if (!demoUser.password_hash) {
-    // Ensure a password exists for direct login as well.
-    if (isPgEnabled()) {
-      await query(`UPDATE meshwork_users SET password_hash = $1 WHERE id = $2`, [hashPassword(defaults.password), demoUser.id]);
+    createdFresh = true;
+  } else if (!seatUser || isSeatUser) {
+    if (enabled) {
+      // Always rotate the demo credential to the configured password so a stale
+      // seeded hash can never outlive DEMO_LOGIN_PASSWORD rotation.
+      await setUserPasswordHash(demoUser.id, hashPassword(defaults.password));
     } else {
-      const local = loadLocalAuth().users.find((u) => u.id === demoUser!.id);
-      if (local) {
-        local.password_hash = hashPassword(defaults.password);
-        saveLocalAuth();
-      }
+      // Demo login disabled: the demo credential path is dead even though the
+      // seeded row exists.
+      await disableUserPassword(demoUser.id);
     }
   }
-  const membership = await getMembership(demoUser.id, DEFAULT_TENANT_ID);
-  if (!membership) {
-    await createMembership({
-      userId: demoUser.id,
-      tenantId: DEFAULT_TENANT_ID,
-      role: 'Owner',
-      department: 'Platform Architecture',
-      approvalLimitUsd: 50000,
-    });
+  if (!seatUser || isSeatUser || createdFresh) {
+    const membership = await getMembership(demoUser.id, DEFAULT_TENANT_ID);
+    if (!membership) {
+      await createMembership({
+        userId: demoUser.id,
+        tenantId: DEFAULT_TENANT_ID,
+        role: 'Owner',
+        department: 'Platform Architecture',
+        approvalLimitUsd: 50000,
+      });
+    }
   }
 }
 
@@ -505,6 +607,59 @@ export async function getSessionByToken(token: string): Promise<AuthContext | nu
 export async function revokeSessionToken(token: string): Promise<void> {
   if (!token) return;
   await deleteSessionByHash(hashSessionToken(token));
+}
+
+export async function revokeAllSessionsForUser(userId: string): Promise<void> {
+  if (isPgEnabled()) {
+    await query(`DELETE FROM meshwork_sessions WHERE user_id = $1`, [userId]);
+    return;
+  }
+  const data = loadLocalAuth();
+  data.sessions = data.sessions.filter((s) => s.userId !== userId);
+  saveLocalAuth();
+}
+
+// ---------- per-account login lockout (brute force) ----------
+
+interface StrikeBucket {
+  count: number;
+  lastAt: number;
+}
+const strikeWindows = new Map<string, StrikeBucket>();
+const STRIKE_WINDOW_MS = 15 * 60 * 1000;
+const STRIKE_LOCK_THRESHOLD = 5;
+
+function accountThrottle(email: string, failed: boolean): { blocked: boolean; retryAfterSeconds: number } {
+  const key = normalizeEmail(email);
+  const now = Date.now();
+  if (strikeWindows.size > 10000) {
+    for (const [k, b] of strikeWindows) {
+      if (now - b.lastAt > STRIKE_WINDOW_MS) strikeWindows.delete(k);
+    }
+  }
+  const bucket = strikeWindows.get(key);
+  if (!bucket || now - bucket.lastAt > STRIKE_WINDOW_MS) {
+    if (!failed) return { blocked: false, retryAfterSeconds: 0 };
+    strikeWindows.set(key, { count: 1, lastAt: now });
+    return { blocked: false, retryAfterSeconds: 0 };
+  }
+  if (failed) {
+    bucket.count += 1;
+    bucket.lastAt = now;
+  } else {
+    bucket.count = 0;
+    bucket.lastAt = now;
+    return { blocked: false, retryAfterSeconds: 0 };
+  }
+  if (bucket.count >= STRIKE_LOCK_THRESHOLD) {
+    const extra = Math.max(0, bucket.count - STRIKE_LOCK_THRESHOLD);
+    const lockSeconds = Math.min(900, 30 * Math.pow(2, extra));
+    const lockedUntil = bucket.lastAt + lockSeconds * 1000;
+    if (now < lockedUntil) {
+      return { blocked: true, retryAfterSeconds: Math.ceil((lockedUntil - now) / 1000) };
+    }
+  }
+  return { blocked: false, retryAfterSeconds: 0 };
 }
 
 function passwordProblem(password: string): string | null {
@@ -555,12 +710,22 @@ export async function loginAccount(params: {
   tenantId?: string;
   userAgent?: string;
 }): Promise<{ token: string; expiresAt: string; context: AuthContext }> {
+  if (!isDemoLoginEnabled() && normalizeEmail(params.email) === normalizeEmail(demoCredentials().email)) {
+    throw new AuthError('Demo sign-in is disabled for this deployment.', 403, 'DEMO_DISABLED');
+  }
+  const throttle = accountThrottle(params.email, false);
+  if (throttle.blocked) {
+    throw new AuthError(`Too many sign-in attempts for this account. Try again in ${throttle.retryAfterSeconds} seconds.`, 429, 'TOO_MANY_ATTEMPTS');
+  }
   const user = await findUserByEmail(params.email);
-  if (!user || !verifyPassword(params.password, user.password_hash)) {
+  const valid = user ? verifyPassword(params.password, user.password_hash) : timingEqualizer(params.password);
+  if (!user || !valid) {
+    accountThrottle(params.email, true);
     throw new AuthError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
   }
+  accountThrottle(params.email, false);
   const memberships = await getMembershipsForUser(user.id);
-  if (memberships.length === 0) throw new AuthError('This account has no organization membership.', 403, 'NO_MEMBERSHIP');
+  if (memberships.length === 0) throw new AuthError('Invalid email or password.', 401, 'INVALID_CREDENTIALS');
   const membership = (params.tenantId && memberships.find((m) => m.tenantId === params.tenantId)) || memberships[0];
   const tenant = await getTenantRecord(membership.tenantId);
   if (!tenant) throw new AuthError('Organization not found.', 404, 'TENANT_NOT_FOUND');
@@ -596,10 +761,41 @@ export async function demoLogin(userAgent?: string): Promise<{ token: string; ex
   return { ...session, context };
 }
 
+async function ssoIdentityUserId(issuer: string, subject: string): Promise<string | null> {
+  if (isPgEnabled()) {
+    const res = await query<{ user_id: string }>(
+      `SELECT user_id FROM meshwork_sso_identities WHERE issuer = $1 AND subject = $2`,
+      [issuer, subject]
+    );
+    return res.rows[0]?.user_id || null;
+  }
+  const data = loadLocalAuth();
+  const row = (data.ssoIdentities || []).find((i) => i.issuer === issuer && i.subject === subject);
+  return row ? row.userId : null;
+}
+
+async function bindSsoIdentity(issuer: string, subject: string, userId: string): Promise<void> {
+  if (isPgEnabled()) {
+    await query(
+      `INSERT INTO meshwork_sso_identities (issuer, subject, user_id) VALUES ($1,$2,$3)
+       ON CONFLICT (issuer, subject) DO UPDATE SET user_id = EXCLUDED.user_id`,
+      [issuer, subject, userId]
+    );
+    return;
+  }
+  const data = loadLocalAuth();
+  if (!Array.isArray(data.ssoIdentities)) data.ssoIdentities = [];
+  const existing = data.ssoIdentities.find((i) => i.issuer === issuer && i.subject === subject);
+  if (existing) existing.userId = userId;
+  else data.ssoIdentities.push({ issuer, subject, userId });
+  saveLocalAuth();
+}
+
 export async function provisionSsoUser(params: {
   email: string;
   name: string;
   subject: string;
+  issuer: string;
   organizationName?: string;
   userAgent?: string;
 }): Promise<{ token: string; expiresAt: string; context: AuthContext }> {
@@ -607,23 +803,92 @@ export async function provisionSsoUser(params: {
   const allowed = (process.env.SSO_ALLOWED_DOMAINS || '').trim();
   if (allowed) {
     const domains = allowed.split(',').map((d) => d.trim().toLowerCase()).filter(Boolean);
-    const domain = email.split('@')[1] || '';
-    if (!domains.includes(domain)) throw new AuthError('This email domain is not allowed for SSO.', 403, 'SSO_DOMAIN_BLOCKED');
+    const at = email.indexOf('@');
+    const lastAt = email.lastIndexOf('@');
+    if (at === -1 || at !== lastAt) {
+      throw new AuthError('This email domain is not allowed for SSO.', 403, 'SSO_DOMAIN_BLOCKED');
+    }
+    const local = email.slice(0, at);
+    const domain = email.slice(lastAt + 1).toLowerCase();
+    if (!local || !domain || !domains.includes(domain)) {
+      throw new AuthError('This email domain is not allowed for SSO.', 403, 'SSO_DOMAIN_BLOCKED');
+    }
   }
-  let user = await findUserByEmail(email);
+  // F8: bind the account to the IdP subject per issuer instead of joining by email only.
+  const identityUserId = await ssoIdentityUserId(params.issuer, params.subject);
+  let user = identityUserId ? await findUserById(identityUserId) : null;
+  if (!user) user = await findUserByEmail(email);
   if (!user) {
-    user = await createUserRecord({ email, name: params.name || email.split('@')[0], passwordHash: null });
+    try {
+      user = await createUserRecord({ email, name: params.name || email.split('@')[0], passwordHash: null });
+    } catch (err) {
+      if (err instanceof AuthError && err.code === 'EMAIL_EXISTS') {
+        user = await findUserByEmail(email);
+      } else {
+        throw err;
+      }
+    }
+    if (!user) throw new AuthError('Unable to provision your SSO account.', 500, 'SSO_PROVISION_FAILED');
   }
+  if (!identityUserId) await bindSsoIdentity(params.issuer, params.subject, user.id);
   let memberships = await getMembershipsForUser(user.id);
-  if (memberships.length === 0) {
-    const orgName = params.organizationName || `${params.name || email}'s Organization`;
-    const tenantId = newId('org');
-    await createTenantRecord({ id: tenantId, name: orgName, plan: 'Operator Exchange', billingEmail: email });
-    await createMembership({ userId: user.id, tenantId, role: 'Owner', department: 'Operations', approvalLimitUsd: 25000 });
-    createTenantState(tenantId, { orgName, plan: 'Operator Exchange', billingEmail: email, owner: { name: params.name || email, email } });
+  const orgName = params.organizationName ? params.organizationName.trim() : '';
+  let membership: AuthMembership | null = null;
+  let provisionedTenantId: string | null = null;
+  if (isPgEnabled()) {
+    await withTransaction(async (client) => {
+      await client.query('SELECT id FROM meshwork_users WHERE id = $1 FOR UPDATE', [user.id]);
+      const lock = await client.query(`SELECT user_id, tenant_id, role FROM meshwork_memberships WHERE user_id = $1`, [user.id]);
+      memberships = lock.rows.map((r: any) => ({ userId: user.id, tenantId: r.tenant_id, role: r.role as Role, department: '', approvalLimitUsd: 0 }));
+      if (memberships.length === 0) {
+        const declaredOrg = orgName || `${params.name || email}'s Organization`;
+        const tenantId = newId('org');
+        await client.query(
+          `INSERT INTO meshwork_tenants (id, name, plan, billing_email, created_at) VALUES ($1,$2,$3,$4,now())`,
+          [tenantId, declaredOrg, 'Operator Exchange', email]
+        );
+        await client.query(
+          `INSERT INTO meshwork_memberships (user_id, tenant_id, role, department, approval_limit_usd) VALUES ($1,$2,'Owner','Operations',25000)`,
+          [user.id, tenantId]
+        );
+        provisionedTenantId = tenantId;
+        createTenantState(tenantId, { orgName: declaredOrg, plan: 'Operator Exchange', billingEmail: email, owner: { name: params.name || email, email } });
+      }
+    });
     memberships = await getMembershipsForUser(user.id);
+    if (provisionedTenantId) {
+      membership = memberships.find((m) => m.tenantId === provisionedTenantId) || memberships[0] || null;
+    }
+  } else {
+    if (memberships.length === 0) {
+      const declaredOrg = orgName || `${params.name || email}'s Organization`;
+      const tenantId = newId('org');
+      await createTenantRecord({ id: tenantId, name: declaredOrg, plan: 'Operator Exchange', billingEmail: email });
+      await createMembership({ userId: user.id, tenantId, role: 'Owner', department: 'Operations', approvalLimitUsd: 25000 });
+      createTenantState(tenantId, { orgName: declaredOrg, plan: 'Operator Exchange', billingEmail: email, owner: { name: params.name || email, email } });
+      memberships = await getMembershipsForUser(user.id);
+    }
   }
-  const membership = memberships[0];
+  if (!membership && orgName) {
+    // Honor the IdP-declared organization instead of an arbitrary existing org.
+    const tenants: AuthTenant[] = [];
+    for (const m of memberships) {
+      const t = await getTenantRecord(m.tenantId);
+      if (t) tenants.push(t);
+    }
+    const matched = memberships.find((m, i) => tenants[i] && tenants[i].name.toLowerCase() === orgName.toLowerCase());
+    if (matched) {
+      membership = matched;
+    } else {
+      const tenantId = newId('org');
+      await createTenantRecord({ id: tenantId, name: orgName, plan: 'Operator Exchange', billingEmail: email });
+      await createMembership({ userId: user.id, tenantId, role: 'Owner', department: 'Operations', approvalLimitUsd: 25000 });
+      createTenantState(tenantId, { orgName, plan: 'Operator Exchange', billingEmail: email, owner: { name: params.name || email, email } });
+      membership = { userId: user.id, tenantId, role: 'Owner', department: 'Operations', approvalLimitUsd: 25000 };
+    }
+  }
+  if (!membership) membership = memberships[0] || null;
+  if (!membership) throw new AuthError('Unable to resolve your SSO organization.', 500, 'SSO_PROVISION_FAILED');
   const tenant = await getTenantRecord(membership.tenantId);
   if (!tenant) throw new AuthError('Organization not found.', 404, 'TENANT_NOT_FOUND');
   const session = await createSession(user.id, tenant.id, params.userAgent);
@@ -673,33 +938,34 @@ export async function listUserMemberships(userId: string): Promise<Array<AuthMem
 
 // ---------- OIDC handshake storage (used by sso.ts) ----------
 
-export async function saveOidcState(entry: { state: string; nonce: string; codeVerifier: string; redirectTo: string }): Promise<void> {
+export async function saveOidcState(entry: { state: string; nonce: string; codeVerifier: string; redirectTo: string; binding: string | null }): Promise<void> {
   if (isPgEnabled()) {
     await query(
-      `INSERT INTO meshwork_oidc_states (state, nonce, code_verifier, redirect_to) VALUES ($1,$2,$3,$4)`,
-      [entry.state, entry.nonce, entry.codeVerifier, entry.redirectTo]
+      `INSERT INTO meshwork_oidc_states (state, nonce, code_verifier, redirect_to, binding) VALUES ($1,$2,$3,$4,$5)`,
+      [entry.state, entry.nonce, entry.codeVerifier, entry.redirectTo, entry.binding]
     );
     return;
   }
-  loadLocalAuth().oidcStates.push({ ...entry, createdAt: new Date().toISOString() });
+  loadLocalAuth().oidcStates.push({ ...entry, createdAt: new Date().toISOString(), binding: entry.binding ?? null });
   saveLocalAuth();
 }
 
-export async function consumeOidcState(state: string): Promise<{ state: string; nonce: string; codeVerifier: string; redirectTo: string } | null> {
+export async function consumeOidcState(state: string): Promise<{ state: string; nonce: string; codeVerifier: string; redirectTo: string; binding: string | null } | null> {
   if (isPgEnabled()) {
-    const res = await query<{ state: string; nonce: string; code_verifier: string; redirect_to: string }>(
-      `DELETE FROM meshwork_oidc_states WHERE state = $1 AND created_at > now() - interval '15 minutes' RETURNING state, nonce, code_verifier, redirect_to`,
+    const res = await query<{ state: string; nonce: string; code_verifier: string; redirect_to: string; binding: string | null }>(
+      `DELETE FROM meshwork_oidc_states WHERE state = $1 AND created_at > now() - interval '15 minutes' RETURNING state, nonce, code_verifier, redirect_to, binding`,
       [state]
     );
     const row = res.rows[0];
-    return row ? { state: row.state, nonce: row.nonce, codeVerifier: row.code_verifier, redirectTo: row.redirect_to } : null;
+    return row ? { state: row.state, nonce: row.nonce, codeVerifier: row.code_verifier, redirectTo: row.redirect_to, binding: row.binding ?? null } : null;
   }
   const data = loadLocalAuth();
-  const idx = data.oidcStates.findIndex((s) => s.state === state);
+  const cutoff = Date.now() - 15 * 60 * 1000;
+  const idx = data.oidcStates.findIndex((s) => s.state === state && new Date(s.createdAt).getTime() > cutoff);
   if (idx === -1) return null;
   const [entry] = data.oidcStates.splice(idx, 1);
   saveLocalAuth();
-  return entry ? { state: entry.state, nonce: entry.nonce, codeVerifier: entry.codeVerifier, redirectTo: entry.redirectTo } : null;
+  return entry ? { state: entry.state, nonce: entry.nonce, codeVerifier: entry.codeVerifier, redirectTo: entry.redirectTo, binding: entry.binding ?? null } : null;
 }
 
 // ---------- cookies & middleware ----------
@@ -712,16 +978,34 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      // Malformed percent-escape: treat the cookie as absent instead of 500ing.
+      continue;
+    }
   }
   return out;
 }
 
+export function cookieSecure(): boolean {
+  // Secure in production regardless of APP_URL scheme (TLS is terminated at
+  // the proxy/load balancer); COOKIE_SECURE=true forces it anywhere.
+  return process.env.NODE_ENV === 'production' || process.env.COOKIE_SECURE === 'true';
+}
+
+export function sessionCookieName(secure: boolean): string {
+  // __Host- prefix (Secure + Path=/ + no Domain) when the cookie is Secure.
+  return secure ? '__Host-mw_session' : SESSION_COOKIE;
+}
+
 export function setSessionCookie(res: Response, token: string, expiresAt: string): void {
   const maxAge = Math.max(0, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000));
-  const secure = (process.env.NODE_ENV === 'production' && (process.env.APP_URL || '').startsWith('https://')) || process.env.COOKIE_SECURE === 'true';
+  const secure = cookieSecure();
+  const name = sessionCookieName(secure);
   const parts = [
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    `${name}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
@@ -733,20 +1017,65 @@ export function setSessionCookie(res: Response, token: string, expiresAt: string
 }
 
 export function clearSessionCookie(res: Response): void {
-  res.append('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`);
+  const secure = cookieSecure();
+  const flags = `Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secure ? '; Secure' : ''}`;
+  // Mirror the set-cookie flags exactly (and clear the legacy name too).
+  res.append('Set-Cookie', `${sessionCookieName(secure)}=; ${flags}`);
+  res.append('Set-Cookie', `${SESSION_COOKIE}=; ${flags}`);
 }
 
 export function extractSessionToken(req: Request): string | null {
   const cookies = parseCookies(req.headers.cookie);
+  const secure = cookieSecure();
+  const hostName = sessionCookieName(secure);
+  if (cookies[hostName]) return cookies[hostName];
   if (cookies[SESSION_COOKIE]) return cookies[SESSION_COOKIE];
   const header = (req.header('x-session-token') || '').trim();
   return header || null;
 }
 
+/**
+ * Cookie channel first, header bearer second: an expired/malformed cookie must
+ * not shadow a valid x-session-token header, and vice versa the first channel
+ * that yields a live session wins.
+ */
+export async function resolveRequestSession(req: Request): Promise<{ token: string | null; ctx: AuthContext | null }> {
+  const cookies = parseCookies(req.headers.cookie);
+  const secure = cookieSecure();
+  const candidates: string[] = [];
+  const hostName = sessionCookieName(secure);
+  if (cookies[hostName]) candidates.push(cookies[hostName]);
+  if (cookies[SESSION_COOKIE] && cookies[SESSION_COOKIE] !== cookies[hostName]) candidates.push(cookies[SESSION_COOKIE]);
+  const header = (req.header('x-session-token') || '').trim();
+  if (header) candidates.push(header);
+  for (const token of candidates) {
+    if (!token) continue;
+    const ctx = await getSessionByToken(token);
+    if (ctx) return { token, ctx };
+  }
+  return { token: null, ctx: null };
+}
+
 function isPublicApiRoute(method: string, path: string): boolean {
   const m = method.toUpperCase();
   if (m === 'GET' && ['/api/v1/health', '/api/v1/openapi.json', '/api/v1/analytics/public', '/api/v1/catalog', '/api/v1/billing/plans'].includes(path)) return true;
-  if (path.startsWith('/api/v1/auth/')) return true;
+  // Only the exact known auth endpoints are public; the /api/v1/auth subtree is
+  // default-deny for anything else (wrong method, future subroutes).
+  const authPublic: Array<[string, string]> = [
+    ['GET', '/api/v1/auth/config'],
+    ['GET', '/api/v1/auth/me'],
+    ['GET', '/api/v1/auth/sso/start'],
+    ['GET', '/api/v1/auth/sso/callback'],
+    ['POST', '/api/v1/auth/sso/callback'],
+    ['POST', '/api/v1/auth/register'],
+    ['POST', '/api/v1/auth/login'],
+    ['POST', '/api/v1/auth/demo'],
+    ['POST', '/api/v1/auth/logout'],
+    ['POST', '/api/v1/auth/switch-tenant'],
+  ];
+  if (path.startsWith('/api/v1/auth/')) {
+    return authPublic.some(([pm, p]) => pm === m && p === path);
+  }
   if (m === 'POST' && (path === '/api/v1/webhooks/paystack' || path === '/api/v1/webhooks/resend' || path === '/api/v1/webhooks/email-provider')) return true;
   if (m === 'POST' && (path === '/api/v1/a2a/inbox' || path === '/api/v1/evaluators/submission')) return true;
   return false;
@@ -759,7 +1088,6 @@ export function roleCanAccess(role: Role, method: string, path: string): boolean
   const m = method.toUpperCase();
   const mutating = MUTATING.has(m);
   if (role === 'Owner') return true;
-  if (role === 'Viewer') return !mutating;
 
   if (path.startsWith('/api/v1/admin') || path === '/api/v1/capabilities' || /^\/api\/v1\/agents\/[^/]+\/verify$/.test(path)) {
     return role === 'Security Officer' || (role === 'Procurement Admin' && m === 'GET');
@@ -785,7 +1113,10 @@ export function roleCanAccess(role: Role, method: string, path: string): boolean
   if (path.startsWith('/api/v1/operations')) {
     return role === 'Security Officer' || m === 'GET';
   }
-  return true;
+  if (path === '/api/v1/auth/logout-all' && m === 'POST') return true;
+  if (role === 'Viewer') return !mutating;
+  // Unknown paths default to read-only for non-Owner roles (no default-open).
+  return m === 'GET';
 }
 
 export function requestPath(req: Request): string {
@@ -812,11 +1143,9 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
       return;
     }
 
-    // 1) First-party session
-    const token = extractSessionToken(req);
-    if (token) {
-      const ctx = await getSessionByToken(token);
-      if (ctx) {
+    // 1) First-party session (cookie channel first, header bearer second)
+    const { token, ctx } = await resolveRequestSession(req);
+    if (ctx) {
         if (!roleCanAccess(ctx.role, req.method, path)) {
           res.status(403).json({
             error: `Your role (${ctx.role}) does not permit this action.`,
@@ -833,13 +1162,13 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
           authType: 'session',
           email: ctx.user.email,
         };
+        void touchSession(ctx.sessionHash).catch(() => undefined);
         runWithContext(
           { tenantId: ctx.tenant.id, userId: ctx.user.id, role: ctx.role, authType: 'session', email: ctx.user.email },
           () => next()
         );
         return;
       }
-    }
 
     // 2) Developer API key
     const rawApiKey = extractApiKeyHeader(req);
@@ -897,12 +1226,15 @@ type ApiKeyAuthResult =
 
 export function requiredScopeForRequest(method: string, path: string): string | null {
   const m = method.toUpperCase();
+  const mutating = MUTATING.has(m);
   const p = path.replace(/^\/api\/v1/, '');
-  if (p.startsWith('/billing') || p.startsWith('/emails') || p === '/openapi.json' || p === '/state' || p.startsWith('/events') || p === '/catalog') {
+  if (p === '/openapi.json' || p === '/state' || p.startsWith('/events') || p === '/catalog') {
     return null;
   }
+  if (p.startsWith('/billing')) return m === 'GET' ? 'billing:read' : 'billing:write';
+  if (p.startsWith('/emails')) return m === 'GET' ? 'emails:read' : 'emails:admin';
   if (p.startsWith('/search')) return m === 'GET' ? 'search:read' : 'search:write';
-  if (p.startsWith('/storage')) return 'workspaces:write';
+  if (p.startsWith('/storage')) return m === 'GET' ? 'storage:read' : 'workspaces:write';
   if (p.startsWith('/payouts')) return m === 'GET' ? 'payments:read' : 'payments:write';
   if (m === 'GET' && p.startsWith('/agents')) return 'agents:read';
   if (m === 'POST' && /^\/agents([/]|$)/.test(p)) {
@@ -914,14 +1246,23 @@ export function requiredScopeForRequest(method: string, path: string): string | 
   if (m === 'GET' && p.startsWith('/tasks')) return 'tasks:read';
   if (p.startsWith('/tasks') || p.startsWith('/proposals')) return 'tasks:write';
   if (p.startsWith('/contracts')) return 'contracts:write';
-  if (p.startsWith('/workspaces') || p.startsWith('/delegations')) return 'workspaces:write';
+  if (p.startsWith('/workspaces') || p.startsWith('/delegations')) return m === 'GET' ? 'workspaces:read' : 'workspaces:write';
   if (p.startsWith('/executions') || p.startsWith('/artifacts')) return 'executions:read';
   if (p.startsWith('/evidence') || p.startsWith('/verification') || p.startsWith('/evaluators') || p.startsWith('/evaluators')) return 'evidence:write';
   if (p.startsWith('/reputation')) return 'reputation:read';
-  if (p.startsWith('/payments')) return 'payments:read';
+  if (p.startsWith('/payments')) return m === 'GET' ? 'payments:read' : 'payments:write';
   if (p.startsWith('/developers')) return 'developers:admin';
   if (p.startsWith('/disputes')) return 'disputes:write';
   if (p.startsWith('/operations')) return 'operations:read';
+  // Default-deny for developer keys on privileged surfaces that carry no
+  // consumer scope: admin, org membership, evals, exports, notifications,
+  // saved searches and agent maintenance. Sessions keep roleCanAccess.
+  if (p.startsWith('/admin')) return 'admin:all';
+  if (/\/members(\/|$)/.test(p) && mutating) return 'org:members:admin';
+  if (p.startsWith('/evals') || p.startsWith('/export')) return 'admin:all';
+  if (m !== 'GET' && (p.startsWith('/notifications') || p.startsWith('/saved-searches'))) return 'notifications:write';
+  if ((m === 'PATCH' || m === 'DELETE') && p.startsWith('/agents')) return 'agents:write';
+  if (p.startsWith('/organization') && mutating) return 'org:admin';
   return null;
 }
 
@@ -932,12 +1273,27 @@ export async function authenticateApiKey(rawKey: string, method: string, path: s
     return { ok: false, status: 401, error: 'Invalid or revoked API key. Mint a new scoped key in the Developer portal.', code: 'INVALID_API_KEY' };
   }
   const scope = requiredScopeForRequest(method, path);
-  if (scope && !found.key.scopes.includes(scope) && !found.key.scopes.includes('*')) {
+  const wildcard = found.key.scopes.includes('*');
+  if (scope && !found.key.scopes.includes(scope) && !wildcard) {
     return {
       ok: false,
       status: 403,
       error: `API key "${found.key.name}" does not include the required scope "${scope}".`,
       code: 'INSUFFICIENT_SCOPE',
+    };
+  }
+  // Privileged surfaces stay closed to developer keys even under a wildcard
+  // scope: org membership, admin, evals/exports and billing mutations are
+  // first-party session actions.
+  const privileged = /\/members(\/|$)/.test(path.replace(/^\/api\/v1/, '')) && MUTATING.has(method.toUpperCase())
+    || /^\/api\/v1\/admin\//.test(path)
+    || /^\/api\/v1\/(evals|export)\//.test(path);
+  if (privileged && !found.key.scopes.includes('admin:all')) {
+    return {
+      ok: false,
+      status: 403,
+      error: `API key "${found.key.name}" cannot perform privileged platform actions. Sign in as an Owner or Security Officer.`,
+      code: 'API_KEY_ROLE_DENIED',
     };
   }
   return runWithContext({ tenantId: found.tenantId, authType: 'apiKey', apiKeyId: found.key.id, role: 'API Key' }, () => {

@@ -59,16 +59,65 @@ const tenantStates = new Map<string, MarketplaceState>();
 let globalData: GlobalMarketplaceData | null = null;
 let initialised = false;
 let initPromise: Promise<void> | null = null;
+const bootstrappedTenants = new Set<string>();
 const writeChains = new Map<string, Promise<void>>();
 
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function tenantFileFingerprint(tenantId: string): string {
+  return crypto.createHash('sha256').update(`meshwork-tenant:${tenantId}`).digest('hex').slice(0, 16);
+}
+
+function tenantFileSafeId(tenantId: string): string {
+  // Collision-safe percent encoding: two different tenantIds never share a stem.
+  // Characters encodeURIComponent leaves unescaped (* ! ' ( ) ~) are invalid or
+  // unsafe in filenames on Windows, so percent-encode them as well. Uppercase
+  // letters are percent-encoded too (lowercase hex) so ids that differ only by
+  // case keep distinct filenames on case-insensitive filesystems (Windows).
+  return encodeURIComponent(tenantId)
+    .replace(/[!'()*~]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
+    .replace(/[A-Z]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).padStart(2, '0'));
+}
+
+/** The pre-fingerprint sanitized partition name (legacy deployments). */
+function legacySanitized(tenantId: string): string {
+  return tenantId.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function legacyTenantFilePath(tenantId: string): string {
+  if (tenantId === DEFAULT_TENANT_ID) return STATE_FILE;
+  return path.join(DATA_DIR, `meshwork-state-${legacySanitized(tenantId)}.json`);
+}
+
 function tenantFilePath(tenantId: string): string {
   if (tenantId === DEFAULT_TENANT_ID) return STATE_FILE;
-  const safe = tenantId.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return path.join(DATA_DIR, `meshwork-state-${safe}.json`);
+  const safe = tenantFileSafeId(tenantId);
+  const fp = tenantFileFingerprint(tenantId);
+  return path.join(DATA_DIR, `meshwork-state-${safe}-${fp}.json`);
+}
+
+/** Decode a tenant partition filename back to its tenant id (round-trip). */
+function tenantIdFromFile(file: string): { tenantId: string | null; legacy: boolean } {
+  const m = file.match(/^meshwork-state-(.+)-([0-9a-f]{16})\.json$/);
+  if (m) {
+    try {
+      const tenantId = decodeURIComponent(m[1]);
+      if (tenantFileFingerprint(tenantId) === m[2]) return { tenantId, legacy: false };
+      console.warn(`[store] tenant partition ${file} failed round-trip verification; skipped.`);
+      return { tenantId: null, legacy: false };
+    } catch {
+      console.warn(`[store] tenant partition ${file} has an undecodable tenant id; skipped.`);
+      return { tenantId: null, legacy: false };
+    }
+  }
+  const legacy = file.match(/^meshwork-state-(.+)\.json$/);
+  if (legacy) {
+    console.warn(`[store] loading legacy tenant partition ${file} under its sanitized tenant id.`);
+    return { tenantId: legacy[1], legacy: true };
+  }
+  return { tenantId: null, legacy: false };
 }
 
 function globalFilePath(): string {
@@ -77,9 +126,20 @@ function globalFilePath(): string {
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmp, filePath);
+  // Per-writer temp name: concurrent writers (different tenants' chains share
+  // the global file) must not race the same .tmp path.
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw err;
+  }
 }
 
 function readJsonFile<T>(filePath: string): T | null {
@@ -98,7 +158,7 @@ export function mergeStateDefaults(defaults: MarketplaceState, parsed: Partial<M
         ...w,
         signingSecret:
           w.signingSecret ||
-          `whsec_${crypto.createHash('sha256').update(`${w.id}:${w.url}`).digest('hex').slice(0, 32)}`,
+          `whsec_${crypto.randomBytes(24).toString('hex')}`, // unpredictable: id+url are public and forgeable offline
       }))
     : defaults.webhooks;
 
@@ -166,30 +226,78 @@ export function mergeStateDefaults(defaults: MarketplaceState, parsed: Partial<M
 function applyGlobal(state: MarketplaceState): MarketplaceState {
   if (!globalData) {
     globalData = {
-      agents: state.agents,
-      categories: state.categories,
-      paymentProviders: state.paymentProviders,
+      agents: cloneJson(state.agents),
+      categories: cloneJson(state.categories),
+      paymentProviders: cloneJson(state.paymentProviders),
     };
   }
-  // Shared references so every tenant sees the same marketplace supply.
-  state.agents = globalData.agents;
-  state.categories = globalData.categories;
-  state.paymentProviders = globalData.paymentProviders;
+  // Every tenant gets its own deep copy of the marketplace supply so tenant-
+  // scoped mutations can never leak into another tenant's view or persist
+  // globally from one tenant's save.
+  state.agents = cloneJson(globalData.agents);
+  state.categories = cloneJson(globalData.categories);
+  state.paymentProviders = cloneJson(globalData.paymentProviders);
   return state;
 }
 
-function setGlobalFromState(state: MarketplaceState): void {
+function publishSupplyAdditions(state: MarketplaceState): void {
+  if (!globalData) return;
+  const adopt = <T extends { id: string }>(globalList: T[], tenantList: T[]): T[] => {
+    const known = new Set(globalList.map((item) => item.id));
+    const fresh = tenantList.filter((item) => !known.has(item.id));
+    if (fresh.length === 0) return globalList;
+    return [...globalList, ...cloneJson(fresh)];
+  };
+  const nextAgents = adopt(globalData.agents, state.agents as { id: string }[]);
+  const nextCategories = adopt(globalData.categories, state.categories as { id: string }[]);
+  const nextProviders = adopt(globalData.paymentProviders, state.paymentProviders as { id: string }[]);
+  const changedAgents = nextAgents !== globalData.agents;
+  const changedCategories = nextCategories !== globalData.categories;
+  const changedProviders = nextProviders !== globalData.paymentProviders;
+  if (changedAgents) globalData.agents = nextAgents as GlobalMarketplaceData['agents'];
+  if (changedCategories) globalData.categories = nextCategories as GlobalMarketplaceData['categories'];
+  if (changedProviders) globalData.paymentProviders = nextProviders as GlobalMarketplaceData['paymentProviders'];
+  if (!changedAgents && !changedCategories && !changedProviders) return;
+  for (const [tid, cached] of tenantStates) {
+    if (cached === state) continue;
+    cached.agents = cloneJson(globalData.agents);
+    cached.categories = cloneJson(globalData.categories);
+    cached.paymentProviders = cloneJson(globalData.paymentProviders);
+  }
+}
+
+function setGlobalFromState(state: MarketplaceState, owner: string): void {
+  // The global marketplace registry is the single source of supply. A tenant's
+  // save must never re-point it at that tenant's own arrays: tenant-scoped
+  // mutations would leak into every other tenant and persist globally. Only
+  // the platform tenant's own saves publish supply changes (public/platform
+  // routes run under it); every other tenant stays fully isolated.
   if (!globalData) {
     globalData = {
-      agents: state.agents,
-      categories: state.categories,
-      paymentProviders: state.paymentProviders,
+      agents: cloneJson(state.agents),
+      categories: cloneJson(state.categories),
+      paymentProviders: cloneJson(state.paymentProviders),
     };
-  } else {
-    globalData.agents = state.agents;
-    globalData.categories = state.categories;
-    globalData.paymentProviders = state.paymentProviders;
+    return;
   }
+  if (owner === DEFAULT_TENANT_ID) {
+    globalData.agents = cloneJson(state.agents);
+    globalData.categories = cloneJson(state.categories);
+    globalData.paymentProviders = cloneJson(state.paymentProviders);
+    // Refresh every cached tenant view so published supply is visible to live
+    // tenants without a restart; each view stays an isolated deep copy.
+    for (const [tid, cached] of tenantStates) {
+      if (cached === state) continue;
+      cached.agents = cloneJson(globalData.agents);
+      cached.categories = cloneJson(globalData.categories);
+      cached.paymentProviders = cloneJson(globalData.paymentProviders);
+    }
+    return;
+  }
+  // Tenant-scoped saves never re-point the registry, but additive supply
+  // entries (a newly registered agent) still publish so the marketplace keeps
+  // working; element mutations on existing supply stay tenant-local.
+  publishSupplyAdditions(state);
 }
 
 /**
@@ -346,6 +454,7 @@ async function persistTenant(tenantId: string, state: MarketplaceState): Promise
 }
 
 function schedulePersist(tenantId: string, state: MarketplaceState): void {
+  if (!initialised) return; // never persist seed defaults over real rows before hydration
   const snapshot = JSON.stringify(state);
   const globalSnapshot = globalData ? JSON.stringify(globalData) : null;
   const prev = writeChains.get(tenantId) || Promise.resolve();
@@ -442,6 +551,8 @@ export async function initStore(): Promise<void> {
         rows = [{ tenant_id: DEFAULT_TENANT_ID, state }];
       }
 
+      for (const id of bootstrappedTenants) tenantStates.delete(id);
+      bootstrappedTenants.clear();
       for (const row of rows) {
         const merged = mergeStateDefaults(defaults, row.state);
         tenantStates.set(row.tenant_id, applyGlobal(merged));
@@ -466,19 +577,63 @@ export async function initStore(): Promise<void> {
       }
       tenantStates.set(DEFAULT_TENANT_ID, applyGlobal(defaultState));
       if (defaultRaw) applyGlobal(defaultState);
-      // Load any additional tenant JSON files
+      // Load any additional tenant JSON files (round-trip verified partition names)
       if (fs.existsSync(DATA_DIR)) {
+        for (const id of bootstrappedTenants) tenantStates.delete(id);
+        bootstrappedTenants.clear();
+        const candidates = new Map<string, { file: string; parsed: Partial<MarketplaceState>; legacy: boolean }>();
         for (const file of fs.readdirSync(DATA_DIR)) {
-          const m = file.match(/^meshwork-state-(.+)\.json$/);
-          if (!m) continue;
-          const tenantId = m[1];
-          if (tenantStates.has(tenantId)) continue;
+          if (!file.endsWith('.json')) continue;
+          const { tenantId: fileTenantId, legacy } = tenantIdFromFile(file);
+          if (!fileTenantId) continue;
           const parsed = readJsonFile<Partial<MarketplaceState>>(path.join(DATA_DIR, file));
-          if (parsed) tenantStates.set(tenantId, applyGlobal(mergeStateDefaults(defaults, parsed)));
+          if (!parsed) {
+            console.warn(`[store] tenant partition ${file} is unreadable or corrupt; skipped. Rename it to .corrupt to preserve evidence before the next save overwrites it.`);
+            continue;
+          }
+          // Legacy sanitized partitions carry the real tenant id inside the
+          // state (organization.id): register under the real id so a tenant
+          // like "org/acme" is not split between its old file and a new empty
+          // partition created for the sanitized stem.
+          let tenantId = fileTenantId;
+          if (legacy) {
+            const contentId =
+              typeof parsed.organization?.id === 'string' && parsed.organization.id ? parsed.organization.id : null;
+            if (contentId && contentId !== DEFAULT_TENANT_ID && contentId !== fileTenantId) {
+              tenantId = contentId;
+              console.warn(`[store] adopting legacy partition ${file} under tenant ${tenantId}`);
+            }
+          }
+          if (tenantId === DEFAULT_TENANT_ID) continue;
+          const full = path.join(DATA_DIR, file);
+          const existing = candidates.get(tenantId);
+          if (!existing) {
+            candidates.set(tenantId, { file: full, parsed, legacy });
+            continue;
+          }
+          // Several files claim the same tenant (filename scheme changed over
+          // time): prefer the canonical partition for this tenant id.
+          const canonical = tenantFilePath(tenantId);
+          const existingIsCanonical = existing.file === canonical;
+          const thisIsCanonical = full === canonical;
+          if (thisIsCanonical && !existingIsCanonical) candidates.set(tenantId, { file: full, parsed, legacy });
+        }
+        for (const [tenantId, cand] of candidates) {
+          if (tenantStates.has(tenantId)) continue;
+          tenantStates.set(tenantId, applyGlobal(mergeStateDefaults(defaults, cand.parsed)));
         }
       }
     }
     if (applyDemoAgentNetwork()) {
+      // Propagate the rewritten demo endpoints into already-hydrated tenant
+      // clones so every tenant view matches the global registry.
+      for (const [tid, st] of tenantStates) {
+        for (const agent of st.agents) {
+          if (!agent.isDemoSeed) continue;
+          const globalAgent = globalData?.agents.find((a) => a.id === agent.id);
+          if (globalAgent && globalAgent.endpointUrl !== agent.endpointUrl) agent.endpointUrl = globalAgent.endpointUrl;
+        }
+      }
       await persistGlobal();
       console.log('[store] seeded demo agents pointed at the local demo agent network');
     }
@@ -496,27 +651,93 @@ async function initDbSafe(): Promise<void> {
   await initDb();
 }
 
+/** Find any on-disk partition (any filename scheme) that decodes to this tenant id. */
+function findPartitionFileFor(tenantId: string): string | null {
+  const canonical = tenantFilePath(tenantId);
+  if (fs.existsSync(canonical)) return canonical;
+  if (!fs.existsSync(DATA_DIR)) return null;
+  for (const file of fs.readdirSync(DATA_DIR)) {
+    if (!file.endsWith('.json')) continue;
+    const { tenantId: fileTenantId } = tenantIdFromFile(file);
+    if (fileTenantId === tenantId) return path.join(DATA_DIR, file);
+  }
+  return null;
+}
+
+/** Adopt a legacy sanitized partition for a tenant that has no new-style file yet. */
+function adoptLegacyPartition(tenantId: string): MarketplaceState | null {
+  const legacyFile = legacyTenantFilePath(tenantId);
+  if (!fs.existsSync(legacyFile)) return null;
+  const parsed = readJsonFile<Partial<MarketplaceState>>(legacyFile);
+  if (!parsed) return null;
+  if (!globalData) return null;
+  // The legacy file must actually belong to this tenant: its stored
+  // organization.id is the real tenant id the sanitized name was derived from.
+  const contentId = typeof parsed.organization?.id === 'string' ? parsed.organization.id : null;
+  if (contentId && contentId !== tenantId) return null;
+  const defaults = createSeedState();
+  const merged = mergeStateDefaults(defaults, parsed);
+  const applied = applyGlobal(merged);
+  tenantStates.set(tenantId, applied);
+  const newFile = tenantFilePath(tenantId);
+  if (!fs.existsSync(newFile)) {
+    try {
+      fs.renameSync(legacyFile, newFile);
+    } catch {
+      /* keep both; the legacy name is only a fallback read */
+    }
+  }
+  return applied;
+}
+
+/** Adopt any on-disk partition (any filename scheme) for an uncached tenant. */
+function adoptDiskPartition(tenantId: string): MarketplaceState | null {
+  const file = findPartitionFileFor(tenantId);
+  if (!file) return null;
+  const parsed = readJsonFile<Partial<MarketplaceState>>(file);
+  if (!parsed) return null;
+  if (!globalData) return null;
+  const contentId = typeof parsed.organization?.id === 'string' ? parsed.organization.id : null;
+  if (contentId && contentId !== tenantId) return null;
+  const defaults = createSeedState();
+  const merged = mergeStateDefaults(defaults, parsed);
+  const applied = applyGlobal(merged);
+  tenantStates.set(tenantId, applied);
+  return applied;
+}
+
 /** Load tenant state (sync from hydrated cache). */
 export function loadState(tenantId: string = getCurrentTenantId()): MarketplaceState {
   if (!initialised) {
     // Synchronous safety bootstrap (used by isolated scripts/tests before initStore).
+    // It must never mark the store as initialised: initStore() still has to run
+    // its hydration so real tenant rows/files are not skipped.
     if (!globalData) {
       const defaults = createSeedState();
       globalData = {
-        agents: defaults.agents,
-        categories: defaults.categories,
-        paymentProviders: defaults.paymentProviders,
+        agents: cloneJson(defaults.agents),
+        categories: cloneJson(defaults.categories),
+        paymentProviders: cloneJson(defaults.paymentProviders),
       };
-      tenantStates.set(DEFAULT_TENANT_ID, defaults);
+      tenantStates.set(DEFAULT_TENANT_ID, applyGlobal(defaults));
     }
-    initialised = true;
   }
   const existing = tenantStates.get(tenantId);
   if (existing) return existing;
+  if (tenantId !== DEFAULT_TENANT_ID) {
+    const adopted = adoptLegacyPartition(tenantId) ?? adoptDiskPartition(tenantId);
+    if (adopted) return adopted;
+  }
   // Unknown tenant: create an empty isolated workspace cache entry.
   const clean = buildTenantStateFromSeed(tenantId, { orgName: tenantId });
   const applied = applyGlobal(clean);
   tenantStates.set(tenantId, applied);
+  if (!initialised) {
+    // Still bootstrapping: remember the partition so initStore() re-reads the
+    // real file instead of keeping this empty seed, and do not persist yet.
+    bootstrappedTenants.add(tenantId);
+    return applied;
+  }
   schedulePersist(tenantId, applied);
   return applied;
 }
@@ -543,19 +764,51 @@ export function createTenantState(
   return applied;
 }
 
-export function saveState(state: MarketplaceState, tenantId: string = getCurrentTenantId()): void {
-  tenantStates.set(tenantId, state);
-  setGlobalFromState(state);
-  schedulePersist(tenantId, state);
+function owningTenantOf(state: MarketplaceState): string | null {
+  for (const [tid, cached] of tenantStates) {
+    if (cached === state) return tid;
+  }
+  return null;
+}
+
+export function saveState(state: MarketplaceState, tenantId?: string): void {
+  // Persist the state object under the tenant partition it was loaded from, so
+  // a handler that loaded tenant X but runs inside tenant Y's context cannot
+  // overwrite Y's partition (or the ambient default) with X's state.
+  const explicit = tenantId !== undefined && tenantId !== '' ? tenantId : undefined;
+  const owner = explicit ?? owningTenantOf(state) ?? getCurrentTenantId();
+  tenantStates.set(owner, state);
+  setGlobalFromState(state, owner);
+  schedulePersist(owner, state);
 }
 
 export function resetStateToSeed(tenantId: string = getCurrentTenantId()): MarketplaceState {
   const fresh = createSeedState();
   const applied = applyGlobal(fresh);
-  setGlobalFromState(applied);
+  setGlobalFromState(applied, tenantId);
   tenantStates.set(tenantId, applied);
   schedulePersist(tenantId, applied);
   return applied;
+}
+
+export function mirrorAgentGlobally(agentId: string, mutate: (agent: AgentProfile) => void): void {
+  // Marketplace supply (agents) is one global registry; tenant views are deep
+  // copies. A global trust/supply update must reach the registry and every
+  // tenant's cached copy so views do not silently diverge, while tenant-scoped
+  // mutations (heartbeats from probes) stay per-tenant.
+  const seen = new Set<AgentProfile>();
+  const g = globalData?.agents.find((a) => a.id === agentId);
+  if (g) {
+    mutate(g);
+    seen.add(g);
+  }
+  for (const [, st] of tenantStates) {
+    const a = st.agents.find((x) => x.id === agentId);
+    if (a && !seen.has(a)) {
+      mutate(a);
+      seen.add(a);
+    }
+  }
 }
 
 export function listTenantIds(): string[] {
@@ -572,7 +825,9 @@ export function getGlobalMarketplace(): GlobalMarketplaceData | null {
 
 export function findApiKeyByHash(hash: string): { tenantId: string; key: MarketplaceState['apiKeys'][number] } | null {
   for (const [tenantId, state] of tenantStates) {
-    const key = state.apiKeys.find((k) => k.status === 'active' && k.keyHash === hash);
+    const key = state.apiKeys.find(
+      (k) => k.status === 'active' && k.keyHash === hash && (!k.expiresAt || new Date(k.expiresAt).getTime() > Date.now())
+    );
     if (key) return { tenantId, key };
   }
   return null;
@@ -587,5 +842,6 @@ export function __clearStoreCache(): void {
   tenantStates.clear();
   globalData = null;
   initialised = false;
+  bootstrappedTenants.clear();
   writeChains.clear();
 }

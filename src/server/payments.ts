@@ -19,8 +19,30 @@
 import crypto from 'crypto';
 import type { BillingAddon, BillingPlanId, LedgerEntry } from '../domain/types';
 
+const PAYSTACK_ALLOWED_API_HOSTS = new Set(['api.paystack.co']);
+
+function isLoopbackHost(host: string): boolean {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+/**
+ * Paystack API base URL. Only api.paystack.co (HTTPS) and loopback hosts used by
+ * local mock-server tests are accepted; any other host falls back to the real
+ * Paystack API so the live secret key is never sent to an arbitrary host.
+ */
 export function getPaystackBaseUrl(): string {
-  return (process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co').replace(/\/+$/, '');
+  const raw = (process.env.PAYSTACK_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!raw) return 'https://api.paystack.co';
+  try {
+    const url = new URL(raw);
+    const host = url.hostname.toLowerCase();
+    if (PAYSTACK_ALLOWED_API_HOSTS.has(host) || isLoopbackHost(host)) {
+      if (url.protocol === 'https:' || isLoopbackHost(host)) return raw.replace(/\/+$/, '');
+    }
+  } catch {
+    // fall through to the default below
+  }
+  return 'https://api.paystack.co';
 }
 
 export const PAYSTACK_SUPPORTED_CURRENCIES = ['USD', 'NGN', 'KES', 'GHS', 'ZAR', 'XOF'] as const;
@@ -59,7 +81,9 @@ function parseFxRates(): Record<string, number> {
 
 export function getPaystackConfig(): PaystackConfig {
   const key = (process.env.PAYSTACK_SECRET_KEY || '').trim();
-  const placeholder = !key || /^sk_test_x+$/i.test(key) || key === 'MY_PAYSTACK_SECRET_KEY';
+  // Any Paystack test key (sk_test_...) must force Test Mode: test credentials must
+  // never enable live checkout or transfers.
+  const placeholder = !key || /^sk_test_/i.test(key) || key === 'MY_PAYSTACK_SECRET_KEY';
   const forceTest = (process.env.PAYSTACK_FORCE_TEST || '').toLowerCase() === 'true';
   const configured = !placeholder && !forceTest;
   const currency = (process.env.PAYSTACK_CURRENCY || 'USD').trim().toUpperCase();
@@ -112,6 +136,24 @@ export function usdToPaystackAmount(amountUsd: number, currency: string, fxRates
   }
   const factor = ZERO_DECIMAL_CURRENCIES.has(cur) ? 1 : 100;
   return Math.round(amountUsd * rate * factor);
+}
+
+/** Convert Paystack integer subunits back to USD at the configured FX rate. */
+export function paystackSubunitsToUsd(
+  subunits: number,
+  currency: string,
+  fxRates: Record<string, number>
+): number {
+  const cur = currency.toUpperCase();
+  if (!PAYSTACK_SUPPORTED_CURRENCIES.includes(cur as never)) {
+    throw new Error(`Unsupported Paystack currency "${currency}".`);
+  }
+  const rate = cur === 'USD' ? 1 : fxRates[cur];
+  if (!rate || !Number.isFinite(rate) || rate <= 0) {
+    throw new Error(`No FX rate configured for ${cur}. Set PAYSTACK_FX_RATES (units per USD).`);
+  }
+  const factor = ZERO_DECIMAL_CURRENCIES.has(cur) ? 1 : 100;
+  return Math.round((subunits / factor / rate) * 100) / 100;
 }
 
 export class PaystackApiError extends Error {
@@ -317,7 +359,14 @@ export function verifyPaystackWebhookSignature(params: {
   const webhookSecret = (params.webhookSecret || '').trim();
   const secretKey = (params.secretKey || '').trim();
 
-  if (params.paystackSignature && webhookSecret) {
+  // Secrets that may have signed this webhook: the webhook signing secret first,
+  // then the API secret key as fallback so a v2 header is still attempted (and a
+  // legacy header still verifiable) when only one of the two is configured.
+  const signingSecrets: string[] = [];
+  if (webhookSecret) signingSecrets.push(webhookSecret);
+  if (secretKey && !signingSecrets.includes(secretKey)) signingSecrets.push(secretKey);
+
+  if (params.paystackSignature) {
     const tolerance = params.toleranceSeconds ?? 300;
     const now = params.nowSeconds ?? Math.floor(Date.now() / 1000);
     let t: number | null = null;
@@ -336,34 +385,52 @@ export function verifyPaystackWebhookSignature(params: {
         t = Number(value);
       } else if (key === 'v1') {
         const j = value.indexOf(':');
-        if (j !== -1) entries.push({ kid: value.slice(0, j), hex: value.slice(j + 1) });
+        if (j === -1) continue;
+        const hex = value.slice(j + 1);
+        // Validate hex before recording the entry; a header whose signature
+        // entries are all unusable must hard-fail without legacy fallback.
+        if (/^[0-9a-f]{128}$/i.test(hex)) entries.push({ kid: value.slice(0, j), hex });
       }
     }
-    if (!malformed && t !== null && entries.length > 0) {
-      if (Math.abs(now - t) <= tolerance) {
-        const expected = crypto
-          .createHmac('sha512', webhookSecret)
-          .update(`${t}.`)
-          .update(raw)
-          .digest();
-        for (const entry of entries) {
-          if (!/^[0-9a-f]{128}$/i.test(entry.hex)) continue;
-          const provided = Buffer.from(entry.hex, 'hex');
-          if (provided.length === expected.length && crypto.timingSafeEqual(expected, provided)) {
-            return { valid: true, scheme: 'paystack-signature-v2', kid: entry.kid };
-          }
+    if (malformed || t === null || entries.length === 0) {
+      return {
+        valid: false,
+        scheme: 'paystack-signature-v2',
+        reason: 'Paystack-Signature v2 header is malformed or carries no usable signature entries.',
+      };
+    }
+    if (Math.abs(now - t) > tolerance) {
+      return {
+        valid: false,
+        scheme: 'paystack-signature-v2',
+        reason: `Paystack-Signature timestamp ${t} is outside the ${tolerance}s tolerance window.`,
+      };
+    }
+    for (const secret of signingSecrets) {
+      const expected = crypto.createHmac('sha512', secret).update(`${t}.`).update(raw).digest();
+      for (const entry of entries) {
+        const provided = Buffer.from(entry.hex, 'hex');
+        if (provided.length === expected.length && crypto.timingSafeEqual(expected, provided)) {
+          return { valid: true, scheme: 'paystack-signature-v2', kid: entry.kid };
         }
       }
     }
+    return {
+      valid: false,
+      scheme: 'paystack-signature-v2',
+      reason: 'Paystack-Signature v2 did not match the raw request body.',
+    };
   }
 
-  if (params.legacySignature && secretKey) {
+  if (params.legacySignature && signingSecrets.length > 0) {
     const sig = params.legacySignature.trim();
     if (/^[0-9a-f]{128}$/i.test(sig)) {
-      const expected = crypto.createHmac('sha512', secretKey).update(raw).digest();
       const provided = Buffer.from(sig, 'hex');
-      if (provided.length === expected.length && crypto.timingSafeEqual(expected, provided)) {
-        return { valid: true, scheme: 'x-paystack-signature' };
+      for (const secret of signingSecrets) {
+        const expected = crypto.createHmac('sha512', secret).update(raw).digest();
+        if (provided.length === expected.length && crypto.timingSafeEqual(expected, provided)) {
+          return { valid: true, scheme: 'x-paystack-signature' };
+        }
       }
     }
   }
@@ -402,7 +469,8 @@ export function buildSubscriptionLedgerEntry(params: {
     jurisdiction: params.jurisdiction,
     description: `${params.planName} ${params.interval} subscription (${params.reference})`,
     timestamp: params.nowIso,
-    reconciled: true,
+    // Test Mode simulates payments: nothing is reconciled against real funds.
+    reconciled: params.mode === 'live',
   };
 }
 
@@ -435,6 +503,7 @@ export function buildAddonLedgerEntry(params: {
     jurisdiction: params.jurisdiction,
     description: `${params.addon.name} add-on (${params.reference})`,
     timestamp: params.nowIso,
-    reconciled: true,
+    // Test Mode simulates payments: nothing is reconciled against real funds.
+    reconciled: params.mode === 'live',
   };
 }

@@ -25,7 +25,7 @@ import {
   PAYSTACK_TRANSFER_CURRENCIES,
 } from './payments';
 import { dispatchEmail, recipientsFor } from './email';
-import { loadState, saveState } from './store';
+import { flushPersistence, loadState, saveState } from './store';
 
 interface PayoutHelpers {
   sendError: (res: Response, status: number, error: string, code: string) => void;
@@ -112,10 +112,12 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
 
     if (rail.paystackSupported && rail.recipientTypes.includes(parsed.data.recipientType)) {
       const livePayouts = cfg.payoutsEnabled && cfg.configured;
+      // The corridor is validated regardless of whether live payouts are enabled,
+      // so mismatched currency/type never persists as a corridor that can never activate.
+      if (!PAYSTACK_TRANSFER_CURRENCIES.includes(rail.currency.toUpperCase() as (typeof PAYSTACK_TRANSFER_CURRENCIES)[number])) {
+        return sendError(res, 400, `Paystack transfers do not support ${rail.currency}.`, 'UNSUPPORTED_CURRENCY');
+      }
       if (livePayouts) {
-        if (!PAYSTACK_TRANSFER_CURRENCIES.includes(rail.currency.toUpperCase() as (typeof PAYSTACK_TRANSFER_CURRENCIES)[number])) {
-          return sendError(res, 400, `Paystack transfers do not support ${rail.currency}.`, 'UNSUPPORTED_CURRENCY');
-        }
         try {
           const recipient = await paystackCreateTransferRecipient({
             type: parsed.data.recipientType,
@@ -182,14 +184,16 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
     if (contract.operatorName.trim().toLowerCase() !== account.operatorName.trim().toLowerCase()) {
       return sendError(res, 409, `Payout account belongs to "${account.operatorName}", not contract operator "${contract.operatorName}".`, 'OPERATOR_MISMATCH');
     }
-    const existing = state.payoutRecords.filter(
-      (p) => p.contractId === contract.id && ['pending', 'processing', 'paid'].includes(p.status)
-    );
+    // Reservation counts every non-reversed payout attempt for the contract
+    // (pending/processing/paid/failed/manual_required alike) so a retry after a
+    // failed initiation can never re-spend the same balance a second time.
+    const existing = state.payoutRecords.filter((p) => p.contractId === contract.id);
     const reserved = existing.reduce((sum, p) => sum + p.amountUsd, 0);
     const remaining = Math.round((contract.operatorPayoutUsd - reserved) * 100) / 100;
     if (remaining <= 0) return sendError(res, 409, 'This contract has already been fully paid out to the operator.', 'ALREADY_PAID_OUT');
-    const amountUsd = Math.round((parsed.data.amountUsd ?? remaining) * 100) / 100;
-    if (amountUsd > remaining + 0.01) {
+    const defaultAmount = Math.min(remaining, 500000);
+    const amountUsd = Math.round((parsed.data.amountUsd ?? defaultAmount) * 100) / 100;
+    if (amountUsd > remaining) {
       return sendError(res, 409, `Requested payout $${amountUsd.toLocaleString()} exceeds the unpaid operator balance $${remaining.toLocaleString()}.`, 'EXCEEDS_REMAINING');
     }
 
@@ -212,22 +216,29 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
     let paystackResult: { transferCode?: string; status?: string } | null = null;
 
     const canUsePaystack = account.provider === 'paystack' && account.status === 'active' && Boolean(account.recipientCode) && cfg.configured && cfg.payoutsEnabled;
+    let amountSubunit: number | null = null;
     if (canUsePaystack) {
-      let amountSubunit: number;
       try {
         amountSubunit = usdToPaystackAmount(amountUsd, account.currency, cfg.fxRates);
       } catch (err) {
         return sendError(res, 400, `Paystack payout needs an FX rate for ${account.currency}. ${err instanceof Error ? err.message : ''}`.trim(), 'FX_RATE_REQUIRED');
       }
+    }
+    // Insert the payout record BEFORE any Paystack network call so concurrent
+    // payout requests for the same contract serialise against the reservation.
+    state.payoutRecords.unshift(payout);
+    saveState(state);
+    await flushPersistence();
+    if (canUsePaystack) {
       try {
         const transfer = await paystackInitiateTransfer({
-          amountSubunit,
+          amountSubunit: amountSubunit!,
           recipientCode: account.recipientCode!,
           reason: `MESHWORK operator payout ${contract.id}`,
           reference: payoutId,
           narration: `MESHWORK ${contract.agentName} payout`,
         });
-        payout.amountMinor = amountSubunit;
+        payout.amountMinor = amountSubunit!;
         payout.providerReference = transfer.reference || payoutId;
         payout.providerTransferCode = transfer.transfer_code;
         payout.status = 'processing';
@@ -237,7 +248,6 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
         const message = err instanceof PaystackApiError ? err.message : err instanceof Error ? err.message : 'Paystack transfer failed.';
         payout.status = 'failed';
         payout.reason = `Paystack transfer initiation failed: ${message}`;
-        state.payoutRecords.unshift(payout);
         state.auditLog.unshift({
           id: `aud-${crypto.randomBytes(4).toString('hex')}`,
           actor: req.auth?.email || 'Treasury Desk',
@@ -261,7 +271,6 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
       payout.reason = `Operator jurisdiction routes through the provider-independent ${account.provider} rail. Record settlement with the treasury payout flow.`;
     }
 
-    state.payoutRecords.unshift(payout);
     state.auditLog.unshift({
       id: `aud-${crypto.randomBytes(4).toString('hex')}`,
       actor: req.auth?.email || 'Treasury Desk',
@@ -347,6 +356,16 @@ export async function applyPayoutTransferEvent(
     if (payout.status === 'paid') {
       return { matched: true, duplicate: true, payoutId: payout.id, note: `Payout ${payout.id} was already marked paid.` };
     }
+    // Only in-flight Paystack transfers can settle: a failed or manual payout is
+    // never resurrected to paid (double settlement with its replacement).
+    if (payout.status !== 'pending' && payout.status !== 'processing') {
+      return {
+        matched: true,
+        duplicate: true,
+        payoutId: payout.id,
+        note: `Payout ${payout.id} is ${payout.status}; transfer.success refused.`,
+      };
+    }
     payout.status = 'paid';
     payout.completedAt = now;
     payout.updatedAt = now;
@@ -416,6 +435,51 @@ export async function applyPayoutTransferEvent(
   }
 
   if (eventType === 'transfer.failed' || eventType === 'transfer.reversed') {
+    if (payout.status === 'paid' && eventType === 'transfer.reversed') {
+      // Money returned after a paid transfer: post the reversal ledger entry and
+      // freeze retry (the paid payout still reserves the balance) until treasury
+      // confirms the funds came back.
+      const reversalEntry = {
+        id: `LED-PAYOUT-${payout.id}-REV`,
+        idempotencyKey: `payout:${payout.id}:reversed`,
+        contractId: payout.contractId,
+        txType: 'payout' as const,
+        debitAccount: 'asset:paystack_clearing',
+        creditAccount: `payable:operator:${operatorSlug(payout.operatorName)}`,
+        amountUsd: payout.amountUsd,
+        currency: 'USD' as const,
+        provider: 'Paystack Transfers',
+        jurisdiction: account?.country || 'Global',
+        description: `Reversal of Paystack transfer ${payout.providerTransferCode || payout.providerReference || payout.id} for ${payout.operatorName} (${payout.id})`,
+        timestamp: now,
+        reconciled: true,
+      };
+      const postedRev = postIdempotentLedgerEntries(state.ledger, [reversalEntry]);
+      state.ledger = postedRev.ledger;
+      payout.reason = `Paystack reported ${eventType}: ${String(data.reason || data.status || 'transfer reversed after paid')}. Funds returned to the Paystack balance; retry frozen pending treasury confirmation.`;
+      payout.updatedAt = now;
+      state.auditLog.unshift({
+        id: `aud-${crypto.randomBytes(4).toString('hex')}`,
+        actor: 'Paystack Webhook',
+        action: 'payout.reversed',
+        resource: payout.id,
+        tenant: state.organization.name,
+        outcome: 'flagged',
+        detail: payout.reason,
+        timestamp: now,
+      });
+      await dispatchEmail(state, {
+        eventType: 'payout.failed',
+        to: recipients,
+        resourceId: payout.id,
+        idempotencyKey: `payout:${payout.id}:reversed`,
+        data: { payoutId: payout.id, contractId: payout.contractId, amount: payout.amountUsd.toLocaleString(), provider: 'Paystack Transfers', reason: payout.reason },
+      });
+      return { matched: true, duplicate: false, payoutId: payout.id, note: `Payout ${payout.id} reversed after paid; reversal ledger posted.` };
+    }
+    if (payout.status === 'paid') {
+      return { matched: true, duplicate: true, payoutId: payout.id, note: `Payout ${payout.id} already paid; ${eventType} ignored.` };
+    }
     payout.status = 'failed';
     payout.reason = `Paystack reported ${eventType}: ${String(data.reason || data.status || 'transfer failed')}`;
     payout.updatedAt = now;
@@ -442,7 +506,7 @@ export async function applyPayoutTransferEvent(
       eventType: 'payout.failed',
       to: recipients,
       resourceId: payout.id,
-      idempotencyKey: `payout:${payout.id}:failed:${now}`,
+      idempotencyKey: `payout:${payout.id}:${eventType}`,
       data: {
         payoutId: payout.id,
         contractId: payout.contractId,

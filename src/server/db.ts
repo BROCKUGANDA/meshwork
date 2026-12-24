@@ -24,15 +24,21 @@ export function isPgvectorEnabled(): boolean {
 export function getPool(): Pool {
   if (!isPgEnabled()) throw new Error('DATABASE_URL is not configured.');
   if (!pool) {
+    const urlSslMode = String(process.env.DATABASE_URL || '').match(/sslmode=([a-z-]+)/i)?.[1]?.toLowerCase();
     const sslRequired =
       (process.env.DATABASE_SSL || '').toLowerCase() === 'true' ||
-      /sslmode=require/i.test(process.env.DATABASE_URL || '');
+      urlSslMode === 'require' ||
+      urlSslMode === 'verify-ca' ||
+      urlSslMode === 'verify-full';
+    const insecureTls = (process.env.DATABASE_SSL_INSECURE || '').toLowerCase() === 'true';
     pool = new Pool({
       connectionString: process.env.DATABASE_URL,
       max: Number(process.env.DATABASE_POOL_MAX || 10),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
-      ssl: sslRequired ? { rejectUnauthorized: false } : undefined,
+      // Verify the server certificate by default (rejectUnauthorized true).
+      // Disabling verification is an explicit operator opt-in only.
+      ssl: sslRequired ? { rejectUnauthorized: !insecureTls } : undefined,
     });
     pool.on('error', (err) => {
       console.error('[db] idle client error:', err.message);
@@ -114,7 +120,7 @@ const SCHEMA_STATEMENTS = [
     locked_at timestamptz,
     locked_by text,
     last_error text,
-    dedupe_key text UNIQUE,
+    dedupe_key text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
@@ -141,6 +147,29 @@ export async function initDb(): Promise<void> {
   try {
     for (const sql of SCHEMA_STATEMENTS) {
       await client.query(sql);
+    }
+    // Dedupe keys are scoped per (tenant, type): the same key in two tenants is
+    // two different jobs. Legacy column-level UNIQUE would reject cross-tenant
+    // inserts; replace it with a scoped partial unique index.
+    try {
+      const uniques = await client.query(
+        `SELECT conname FROM pg_constraint WHERE conrelid = 'meshwork_jobs'::regclass AND contype = 'u'`
+      );
+      for (const row of uniques.rows) {
+        const cols = await client.query(
+          `SELECT a.attname FROM pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) WHERE c.conname = $1`,
+          [row.conname]
+        );
+        const names = cols.rows.map((r: { attname: string }) => r.attname).join(',');
+        if (names === 'dedupe_key') {
+          await client.query(`ALTER TABLE meshwork_jobs DROP CONSTRAINT IF EXISTS ${row.conname}`);
+        }
+      }
+      await client.query(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_meshwork_jobs_dedupe_scope ON meshwork_jobs (tenant_id, type, dedupe_key) WHERE dedupe_key IS NOT NULL`
+      );
+    } catch {
+      /* legacy schema without the catalog shape: scoped lookups still apply */
     }
     // pgvector semantic search (optional: degrades gracefully when the
     // extension is unavailable; install vector extension in production).

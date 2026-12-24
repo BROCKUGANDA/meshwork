@@ -76,7 +76,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
   const submitRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    if (password.length < 10) {
+    const hasLetter = /[A-Za-z]/.test(password);
+    const hasNumber = /\d/.test(password);
+    if (password.length < 10 || !hasLetter || !hasNumber) {
       setError('Password must be at least 10 characters and include a letter and a number.');
       return;
     }

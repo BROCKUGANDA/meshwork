@@ -31,6 +31,7 @@ import {
   getCurrentTenantId,
   listTenantStates,
   loadState,
+  mirrorAgentGlobally,
   runWithContext,
   saveState,
 } from './store';
@@ -48,7 +49,12 @@ function authRole(req: Request): string {
 }
 
 function canManageNetwork(req: Request): boolean {
-  return req.auth?.authType === 'apiKey' || ['Owner', 'Security Officer', 'Procurement Admin'].includes(authRole(req));
+  if (['Owner', 'Security Officer', 'Procurement Admin'].includes(authRole(req))) return true;
+  if (req.auth?.authType === 'apiKey') {
+    const scopes: string[] = ((req.auth as { scopes?: string[] }).scopes) || [];
+    return scopes.includes('admin:all') || scopes.includes('*');
+  }
+  return false;
 }
 
 function publicEvaluator(ev: EvaluatorRecord) {
@@ -223,26 +229,32 @@ async function finalizeJobIfQuorum(
   const averageScore = Math.round((scores.reduce((sum, s) => sum + s, 0) / scores.length) * 10) / 10;
   const passedEvaluators = submitted.filter((a) => a.passed).length;
   const previousStatus = cap.status;
+  const rawAverage = scores.reduce((sum, s) => sum + s, 0) / scores.length;
   const newStatus: 'claimed' | 'tested' | 'verified' =
-    previousStatus === 'verified'
+    rawAverage >= 92 && passedEvaluators === submitted.length
       ? 'verified'
-      : averageScore >= 92 && passedEvaluators === submitted.length
-      ? 'verified'
-      : averageScore >= 80
+      : rawAverage >= 80
       ? 'tested'
       : 'claimed';
 
   cap.status = newStatus;
   cap.passRate = Math.round(averageScore);
   cap.evaluator = `Independent evaluator panel (${submitted.length})`;
-  cap.verifiedAt = now;
+  // verifiedAt only means "verified as of now": a downgrading panel must not
+  // leave a stale verified stamp on a capability that failed re-verification.
+  cap.verifiedAt = newStatus === 'verified' ? now : previousStatus === 'verified' ? undefined : cap.verifiedAt;
   cap.evidenceSummary = submitted
     .map((a) => `${a.evaluatorName}: ${a.score}/100 (${a.passed ? 'pass' : 'fail'}) — ${a.evidenceSummary || 'no notes'}`)
     .join(' | ')
     .slice(0, 600);
 
   const checksTotal = submitted.reduce((sum, a) => sum + (a.checksTotal || 25), 0);
-  const checksPassed = submitted.reduce((sum, a) => sum + (a.checksPassed ?? Math.round(((a.score ?? 0) / 100) * (a.checksTotal || 25))), 0);
+  const checksPassed = submitted.reduce((sum, a) => {
+    const total = a.checksTotal && a.checksTotal > 0 ? a.checksTotal : 25;
+    const passed =
+      a.checksPassed != null ? Math.min(a.checksPassed, total) : Math.min(Math.round(((a.score ?? 0) / 100) * total), total);
+    return sum + passed;
+  }, 0);
   const evalRun = {
     id: `evr-${crypto.randomBytes(3).toString('hex')}`,
     agentId: agent.id,
@@ -262,7 +274,8 @@ async function finalizeJobIfQuorum(
   };
   state.evalRuns.unshift(evalRun);
 
-  if (previousStatus !== newStatus && (newStatus === 'verified' || newStatus === 'tested')) {
+  const promoted = previousStatus !== newStatus && newStatus !== 'claimed' && previousStatus !== 'verified';
+  if (promoted) {
     const delta = newStatus === 'verified' ? 0.06 : 0.02;
     agent.reputationScore = Math.min(5, Math.round((agent.reputationScore + delta) * 100) / 100);
     state.reputationEvents.unshift({
@@ -275,6 +288,20 @@ async function finalizeJobIfQuorum(
       timestamp: now,
     });
   }
+
+  // Mirror the panel verdict into the global registry and every tenant's cached
+  // copy so marketplace trust signals stay consistent across tenants.
+  mirrorAgentGlobally(agent.id, (a) => {
+    a.reputationScore = agent.reputationScore;
+    const c = a.capabilities.find((x) => x.skill.toLowerCase() === job.skill.toLowerCase());
+    if (c) {
+      c.status = cap.status;
+      c.passRate = cap.passRate;
+      c.evaluator = cap.evaluator;
+      c.verifiedAt = cap.verifiedAt;
+      c.evidenceSummary = cap.evidenceSummary;
+    }
+  });
 
   job.status = 'completed';
   job.result = { averageScore, passedEvaluators, submittedEvaluators: submitted.length, newStatus, previousStatus, completedAt: now };
@@ -339,6 +366,21 @@ async function finalizeJobIfQuorum(
     { tenantId, dedupeKey: `verification:${job.id}` }
   );
   return { completed: true, agentUpdated: true };
+}
+
+const submissionLocks = new Map<string, Promise<void>>();
+
+function locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = submissionLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(() => fn(), () => fn());
+  submissionLocks.set(
+    key,
+    run.then(
+      () => undefined,
+      () => undefined
+    )
+  );
+  return run;
 }
 
 export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers): void {
@@ -457,6 +499,8 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
       if (err instanceof QuotaExceededError) return sendError(res, 402, err.message, err.code);
       throw err;
     }
+    // Persist the quota deduction before any fan-out can fail.
+    saveState(state);
 
     const now = new Date().toISOString();
     const job: VerificationJob = {
@@ -500,14 +544,39 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
     });
     saveState(state);
 
+    const dispatchErrors: string[] = [];
     for (const ev of selected) {
-      await enqueueJob({
-        tenantId: getCurrentTenantId(),
-        type: 'evaluation.dispatch',
-        payload: { jobId: job.id, evaluatorId: ev.id },
-        dedupeKey: `eval:${job.id}:${ev.id}`,
-        maxAttempts: 3,
+      try {
+        await enqueueJob({
+          tenantId: getCurrentTenantId(),
+          type: 'evaluation.dispatch',
+          payload: { jobId: job.id, evaluatorId: ev.id },
+          dedupeKey: `eval:${job.id}:${ev.id}`,
+          maxAttempts: 3,
+        });
+      } catch (err) {
+        // A failed fan-out must not strand a persisted job with quota consumed
+        // and only a prefix of dispatches: record it and let the retry route
+        // re-dispatch failed assignments.
+        dispatchErrors.push(`${ev.id}: ${err instanceof Error ? err.message : String(err)}`);
+        const assignment = job.assignments.find((a) => a.evaluatorId === ev.id);
+        if (assignment) assignment.status = 'failed';
+      }
+    }
+    if (dispatchErrors.length) {
+      job.status = 'queued';
+      job.updatedAt = new Date().toISOString();
+      state.auditLog.unshift({
+        id: `aud-${crypto.randomBytes(4).toString('hex')}`,
+        actor: job.createdBy,
+        action: 'verification.dispatch_partial',
+        resource: job.id,
+        tenant: state.organization.name,
+        outcome: 'flagged',
+        detail: `Dispatch failures: ${dispatchErrors.join('; ').slice(0, 400)}`,
+        timestamp: new Date().toISOString(),
       });
+      saveState(state);
     }
     broadcastEvent({ type: 'verification.job_created', summary: `Verification job ${job.id} queued`, timestamp: now });
     res.status(201).json({
@@ -522,7 +591,9 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
     const state = loadState();
     const job = state.verificationJobs.find((j) => j.id === req.params.id);
     if (!job) return sendError(res, 404, 'Verification job not found.', 'NOT_FOUND');
-    if (job.status === 'completed') return sendError(res, 409, 'Completed verification jobs cannot be retried.', 'CONFLICT');
+    if (job.status === 'completed' || job.status === 'cancelled') {
+      return sendError(res, 409, 'Completed or cancelled verification jobs cannot be retried.', 'CONFLICT');
+    }
     const now = new Date().toISOString();
     const retryIds: string[] = [];
     for (const assignment of job.assignments) {
@@ -561,7 +632,20 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
       evidenceSummary: z.string().trim().min(5).max(1000),
       checksPassed: z.number().int().min(0).max(1000).optional(),
       checksTotal: z.number().int().min(1).max(1000).optional(),
-    });
+    })
+      .superRefine((data, ctx) => {
+        if (
+          data.checksPassed != null &&
+          data.checksTotal != null &&
+          data.checksPassed > data.checksTotal
+        ) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['checksPassed'],
+            message: 'checksPassed cannot exceed checksTotal.',
+          });
+        }
+      });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Invalid evaluation submission.', 'VALIDATION_ERROR');
 
@@ -585,13 +669,22 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
     const assignment = job.assignments.find((a) => a.evaluatorId === evaluatorId);
     if (!assignment) return sendError(res, 403, 'Evaluator is not assigned to this verification job.', 'NOT_ASSIGNED');
 
-    await runWithContext({ tenantId, authType: 'system' }, async () => {
+    await locked(`submission:${tenantId}:${parsed.data.jobId}`, async () => {
+      await runWithContext({ tenantId, authType: 'system' }, async () => {
       const state = loadState(tenantId!);
       const liveJob = state.verificationJobs.find((j) => j.id === parsed.data.jobId)!;
       const liveEvaluator = state.evaluators.find((e) => e.id === evaluatorId)!;
       const liveAssignment = liveJob.assignments.find((a) => a.evaluatorId === evaluatorId)!;
+      if (liveEvaluator.status !== 'active') {
+        res.status(403).json({ error: 'Evaluator is suspended or inactive.', code: 'SUSPENDED_EVALUATOR' });
+        return;
+      }
       if (liveAssignment.status === 'submitted') {
         res.json({ received: true, duplicate: true, job: liveJob });
+        return;
+      }
+      if (liveJob.status === 'completed' || liveJob.status === 'cancelled' || liveJob.status === 'failed') {
+        res.status(409).json({ error: 'Verification job is already closed; late submissions are rejected.', code: 'JOB_TERMINAL' });
         return;
       }
       const now = new Date().toISOString();
@@ -604,14 +697,21 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
       liveAssignment.checksTotal = parsed.data.checksTotal;
       liveEvaluator.completedReviews += 1;
       liveJob.updatedAt = now;
-      const result = await finalizeJobIfQuorum(state, liveJob, tenantId!);
+      let result: { completed: boolean; agentUpdated?: boolean } | undefined;
+      try {
+        result = await finalizeJobIfQuorum(state, liveJob, tenantId!);
+      } catch (err) {
+        saveState(state, tenantId!);
+        throw err;
+      }
       saveState(state, tenantId!);
       broadcastEvent({
-        type: result.completed ? 'verification.completed' : 'verification.submission_received',
-        summary: result.completed ? `Verification ${liveJob.id} completed` : `Submission received for ${liveJob.id}`,
+        type: result?.completed ? 'verification.completed' : 'verification.submission_received',
+        summary: result?.completed ? `Verification ${liveJob.id} completed` : `Submission received for ${liveJob.id}`,
         timestamp: now,
       });
-      res.json({ received: true, duplicate: false, completed: result.completed, job: liveJob });
+      res.json({ received: true, duplicate: false, completed: Boolean(result?.completed), job: liveJob });
+      });
     });
   });
 }

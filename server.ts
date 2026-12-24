@@ -64,12 +64,14 @@ import {
   webhookSecretHint,
 } from './src/server/webhooks';
 import {
+  agentTransportSecret,
   probeAgentTransport,
   registerProtocolHandlers,
   registerProtocolRoutes,
 } from './src/server/protocols';
 import { registerEvaluatorHandlers, registerEvaluatorNetwork } from './src/server/evaluatorNetwork';
 import { ssoConfiguration } from './src/server/sso';
+import { isUnsafeOutboundHost } from './src/server/net';
 import { getStorageConfig, getStorageStatus, initStorage, registerStorageRoutes } from './src/server/storage';
 import {
   getSearchEngineMode,
@@ -84,6 +86,20 @@ import { isPgvectorEnabled } from './src/server/db';
 
 const app = express();
 app.disable('x-powered-by');
+// Trust exactly N proxy hops when deployed behind a load balancer
+// (TRUST_PROXY=1); otherwise X-Forwarded-For is ignored so clients cannot
+// spoof their apparent IP.
+const proxyHops = Number(process.env.TRUST_PROXY || 0);
+app.set('trust proxy', Number.isFinite(proxyHops) && proxyHops > 0 ? proxyHops : false);
+
+// Process-level guards: an async route rejection must never take the whole
+// control plane down (Express 4 does not catch async throws).
+process.on('unhandledRejection', (reason: unknown) => {
+  console.error('[process] unhandled rejection:', reason instanceof Error ? reason.stack || reason.message : reason);
+});
+process.on('uncaughtException', (err: Error) => {
+  console.error('[process] uncaught exception:', err.stack || err.message);
+});
 
 // Security headers applied to every response (API + SPA).
 app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -108,6 +124,10 @@ app.use(
 );
 
 const PORT = Number(process.env.PORT || 3000);
+if (!Number.isFinite(PORT) || PORT <= 0 || PORT > 65535) {
+  console.error(`[config] Invalid PORT "${process.env.PORT}" - falling back to 3000.`);
+}
+const LISTEN_PORT = Number.isFinite(PORT) && PORT > 0 && PORT <= 65535 ? PORT : 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 // Server-side Gemini client (only initialized when key exists)
@@ -162,7 +182,10 @@ app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
       return;
     }
   } catch {
-    // Never fail closed on limiter backend hiccups.
+    // Limiter backend failure fails CLOSED: unthrottled traffic must never be
+    // the fallback state during an outage.
+    res.status(503).json({ error: 'Rate limiter unavailable. Retry shortly.', code: 'RATE_LIMITER_UNAVAILABLE', traceId });
+    return;
   }
   next();
 });
@@ -171,25 +194,14 @@ app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
 // tenant context. Must run after body parsing and rate limiting.
 app.use('/api/v1', authMiddleware);
 
-function isSafeHttpsUrl(raw: string): boolean {
+async function isSafeHttpsUrl(raw: string): Promise<boolean> {
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
     if ((process.env.ALLOW_PRIVATE_OUTBOUND_TARGETS || '').toLowerCase() === 'true') return true;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0' ||
-      host === '::1' ||
-      host === '169.254.169.254' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      return false;
-    }
-    return true;
+    // Resolve the hostname and apply the same private/loopback policy as the
+    // outbound SSRF guard: DNS names that resolve private are blocked too.
+    return !(await isUnsafeOutboundHost(parsed.hostname));
   } catch {
     return false;
   }
@@ -202,43 +214,26 @@ function sendError(res: Response, status: number, error: string, code: string) {
 
 // ---------- Health & Integration Readiness ----------
 app.get('/api/v1/health', (_req, res) => {
-  const states = listTenantStates().map((t) => t.state);
-  const agents = getGlobalMarketplace()?.agents || states[0]?.agents || [];
-  const sso = ssoConfiguration();
+  // Public readiness probe: keep it minimal. No endpoints, buckets, provider
+  // error text, tenant aggregates or env-derived flags are exposed unauthenticated.
+  const storage = getStorageStatus();
+  const cache = getCacheStatus();
+  const email = getEmailProviderStatus();
+  const paystack = getPaystackPublicStatus();
   res.json({
     ok: true,
     service: 'meshwork-control-plane',
     timestamp: new Date().toISOString(),
     infrastructure: {
       persistence: isPgEnabled() ? 'postgresql' : 'json-files',
-      cache: getCacheStatus(),
-      durableJobs: 'enabled',
-      worker: 'enabled',
-      search: {
-        engine: getSearchEngineMode(),
-        pgvectorExtension: isPgvectorEnabled(),
-        embeddingDimensions: 256,
-      },
-      storage: getStorageStatus(),
+      cache: { provider: cache.provider, connected: cache.connected },
+      storage: { provider: storage.provider, connected: storage.connected },
+      search: { engine: getSearchEngineMode(), pgvectorExtension: isPgvectorEnabled() },
     },
-    security: {
-      sessionAuth: 'cookie',
-      multiTenant: true,
-      ssoConfigured: sso.configured,
-      demoLoginEnabled: isDemoLoginEnabled(),
-    },
+    security: { multiTenant: true },
     integrations: {
-      email: getEmailProviderStatus(),
-      paystack: getPaystackPublicStatus(),
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
-    },
-    counts: {
-      tenants: states.length,
-      agents: agents.length,
-      tasks: states.reduce((sum, s) => sum + s.tasks.length, 0),
-      contracts: states.reduce((sum, s) => sum + s.contracts.length, 0),
-      subscriptions: states.reduce((sum, s) => sum + s.subscriptions.length, 0),
-      emailOutbox: states.reduce((sum, s) => sum + s.emailOutbox.length, 0),
+      email: { configured: email.configured, mode: email.mode },
+      paystack: { provider: paystack.provider, configured: paystack.configured },
     },
   });
 });
@@ -268,12 +263,15 @@ app.get('/api/v1/events/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.write('retry: 3000\n\n');
   res.flushHeaders?.();
   res.write(`data: ${JSON.stringify({ type: 'connected', summary: 'Live event stream active', timestamp: new Date().toISOString() })}\n\n`);
-  sseClients.add(res);
-  req.on('close', () => {
-    sseClients.delete(res);
-  });
+  if (sseClients.size < 512) sseClients.add(res);
+  const drop = () => sseClients.delete(res);
+  req.on('close', drop);
+  res.on('error', drop);
+  res.on('finish', drop);
 });
 
 // ---------- OpenAPI 3.1 Contract ----------
@@ -381,7 +379,7 @@ app.post('/api/v1/agents', async (req, res) => {
   if (!parsed.success) {
     return sendError(res, 400, parsed.error.issues[0]?.message || 'Invalid agent payload', 'VALIDATION_ERROR');
   }
-  if (!isSafeHttpsUrl(parsed.data.endpointUrl)) {
+  if (!(await isSafeHttpsUrl(parsed.data.endpointUrl))) {
     return sendError(res, 400, 'Agent endpoint must be a public HTTP(S) URL (loopback and private hosts blocked).', 'INVALID_ENDPOINT');
   }
 
@@ -784,11 +782,16 @@ app.post('/api/v1/proposals', async (req, res) => {
     proposedPriceUsd: parsed.data.proposedPriceUsd,
     estimatedHours: parsed.data.estimatedHours,
     approachSummary: parsed.data.approachSummary,
-    deliverables: task.expectedDeliverables,
-    milestones: [
-      { title: 'Initial discovery & scoped plan', amountUsd: Math.round(parsed.data.proposedPriceUsd * 0.35), dueDays: 2 },
-      { title: 'Verified final deliverable & evidence', amountUsd: parsed.data.proposedPriceUsd - Math.round(parsed.data.proposedPriceUsd * 0.35), dueDays: 6 },
-    ],
+    deliverables: Array.isArray(task.expectedDeliverables) ? [...task.expectedDeliverables] : [],
+    milestones: (() => {
+      const priceCents = Math.round(parsed.data.proposedPriceUsd * 100);
+      const firstCents = Math.round(priceCents * 0.35);
+      const restCents = priceCents - firstCents;
+      return [
+        { title: 'Initial discovery & scoped plan', amountUsd: firstCents / 100, dueDays: 2 },
+        { title: 'Verified final deliverable & evidence', amountUsd: restCents / 100, dueDays: 6 },
+      ];
+    })(),
     dependencies: ['Scoped read-only context packet'],
     limitations: 'Operates strictly within authorized workspace permissions.',
     protocol: agent.protocols[0],
@@ -1851,9 +1854,10 @@ app.post('/api/v1/disputes', async (req, res) => {
   const paidMilestonesGross = contract.milestones
     .filter((m) => m.status === 'paid')
     .reduce((sum, m) => sum + m.amountUsd, 0);
+  const outstandingCents = Math.round((contract.agreedAmountUsd - paidMilestonesGross) * 100) / 100;
   const heldAmountUsd = wasSettled
     ? contract.agreedAmountUsd
-    : Math.max(0, Math.round((contract.agreedAmountUsd - paidMilestonesGross) * 100) / 100) || contract.agreedAmountUsd;
+    : Number.isFinite(outstandingCents) && outstandingCents > 0 ? Math.max(0, outstandingCents) : 0;
   const eligibility = evaluatePaymentEligibility(agent?.operatorCountry || state.organization.defaultResidency || 'Global', state.paymentProviders);
   const providerName = eligibility.recommendedAdapters.find((p) => p.id !== 'paystack')?.name || 'Enterprise Wire Invoice';
   const jurisdiction = agent?.operatorCountry || state.organization.defaultResidency || 'Global';
@@ -2185,6 +2189,7 @@ app.post('/api/v1/developers/api-keys', async (req, res) => {
     createdAt: now,
     lastUsedAt: 'Never',
     status: 'active' as const,
+    expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
     keyHash: hashApiKey(plaintextOnce),
   };
   state.apiKeys.unshift(key);
@@ -2243,7 +2248,7 @@ app.delete('/api/v1/developers/api-keys/:id', async (req, res) => {
 
 app.post('/api/v1/developers/webhooks', async (req, res) => {
   const url = String(req.body?.url || '').trim();
-  if (!isSafeHttpsUrl(url)) return sendError(res, 400, 'Webhook URL must be a valid public HTTP(S) destination.', 'INVALID_URL');
+  if (!(await isSafeHttpsUrl(url))) return sendError(res, 400, 'Webhook URL must be a valid public HTTP(S) destination.', 'INVALID_URL');
   const state = loadState();
   const signingSecret = newWebhookSecret();
   const requestedEvents = Array.isArray(req.body?.events) ? req.body.events.map((e: unknown) => String(e)) : [];
@@ -2305,10 +2310,20 @@ app.post('/api/v1/developers/sandbox-test', (req, res) => {
 // ---------- Organization Governance ----------
 app.patch('/api/v1/organization', async (req, res) => {
   const state = loadState();
-  if (typeof req.body?.monthlyBudgetUsd === 'number' && req.body.monthlyBudgetUsd >= 1000) {
+  if (
+    typeof req.body?.monthlyBudgetUsd === 'number' &&
+    Number.isFinite(req.body.monthlyBudgetUsd) &&
+    req.body.monthlyBudgetUsd >= 1000 &&
+    req.body.monthlyBudgetUsd <= 100_000_000
+  ) {
     state.organization.monthlyBudgetUsd = req.body.monthlyBudgetUsd;
   }
-  if (typeof req.body?.requireHumanApprovalAboveUsd === 'number' && req.body.requireHumanApprovalAboveUsd >= 0) {
+  if (
+    typeof req.body?.requireHumanApprovalAboveUsd === 'number' &&
+    Number.isFinite(req.body.requireHumanApprovalAboveUsd) &&
+    req.body.requireHumanApprovalAboveUsd >= 0 &&
+    req.body.requireHumanApprovalAboveUsd <= 100_000_000
+  ) {
     state.organization.requireHumanApprovalAboveUsd = req.body.requireHumanApprovalAboveUsd;
   }
   if (typeof req.body?.defaultResidency === 'string') {
@@ -2410,12 +2425,33 @@ async function startServer() {
   await initStorage();
   await initSearchIndex();
 
+  // Refuse to start when the A2A signing secret is unconfigured: HMAC auth must
+  // never degenerate to a public dev fallback.
+  try {
+    agentTransportSecret();
+  } catch (err) {
+    console.error('[startup]', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+
   // 2) Register durable job handlers and start the background worker.
   registerWebhookHandlers();
   registerProtocolHandlers();
   registerEvaluatorHandlers();
   onRemoteEvent((payload) => deliverLocalEvent(payload));
   startWorker({ pollMs: Number(process.env.JOB_POLL_MS || 750) });
+
+  // Unmatched API paths answer JSON 404 instead of falling through to the SPA.
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Unknown API route.', code: 'NOT_FOUND' });
+  });
+
+  // Central error middleware (sync throws): never leak stack traces, always JSON.
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[express] error:', err instanceof Error ? err.stack || err.message : err);
+    const traceId = res.getHeader('X-Request-Id');
+    res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR', traceId });
+  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -2437,13 +2473,26 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(LISTEN_PORT, '0.0.0.0', () => {
     console.log(
-      `MESHWORK control plane listening on http://localhost:${PORT} (persistence: ${isPgEnabled() ? 'postgresql' : 'json-files'}, cache: ${getCacheStatus().provider})`
+      `MESHWORK control plane listening on http://localhost:${LISTEN_PORT} (persistence: ${isPgEnabled() ? 'postgresql' : 'json-files'}, cache: ${getCacheStatus().provider})`
     );
   });
 
+  // SSE keep-alive heartbeat so proxies never drop idle streams.
+  const heartbeat = setInterval(() => {
+    for (const res of sseClients) {
+      try {
+        res.write(':hb\n\n');
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }, 25000);
+  heartbeat.unref?.();
+
   const shutdown = async () => {
+    clearInterval(heartbeat);
     await stopWorker();
     await flushPersistence();
     await closeCache();

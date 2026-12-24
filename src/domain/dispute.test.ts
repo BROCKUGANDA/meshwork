@@ -42,7 +42,7 @@ test('dispute hold moves funds from operator payable or authorized funds into es
   assert.equal(settledHold[0].txType, 'dispute_hold');
   assert.equal(settledHold[0].debitAccount, 'payable:operator:kigali_sec_labs');
   assert.equal(settledHold[0].creditAccount, 'liability:dispute_escrow:CTR-DSP-1');
-  assert.equal(settledHold[0].idempotencyKey, 'dispute:dsp-1:hold');
+  assert.equal(settledHold[0].idempotencyKey, 'dispute:dsp-1:hold:5000');
 
   const activeHold = buildDisputeHoldLedgerEntries({
     contract: { ...baseContract, status: 'active' },
@@ -117,7 +117,7 @@ test('buyer-favoured and split dispute resolutions conserve total escrow and are
   assert.equal(split.entries.reduce((sum, e) => sum + e.amountUsd, 0), 5000);
   assert.deepEqual(
     split.entries.map((e) => e.idempotencyKey).sort(),
-    ['dispute:dsp-4:resolve:fee', 'dispute:dsp-4:resolve:refund', 'dispute:dsp-4:resolve:release']
+    ['dispute:dsp-4:resolve:fee:240', 'dispute:dsp-4:resolve:refund:2000', 'dispute:dsp-4:resolve:release:2760']
   );
 
   const first = postIdempotentLedgerEntries([], split.entries);

@@ -40,6 +40,7 @@ import {
   formatUsd,
 } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { isSafeExternalUrl, safeExternalUrl } from '../components/mw/urlSafety';
 
 interface BillingSummary {
   organization: { id: string; name: string; plan: string; billingEmail: string };
@@ -189,7 +190,11 @@ export const BillingPage: React.FC<BillingPageProps> = ({
         } else {
           onToast('Opening checkout…');
         }
-        window.location.assign(res.authorizationUrl);
+        if (isSafeExternalUrl(res.authorizationUrl)) {
+          window.location.assign(res.authorizationUrl);
+        } else {
+          onToast('Unable to open checkout: invalid return URL.', 'error');
+        }
         return;
       }
       onToast('Checkout initialized.');
@@ -324,7 +329,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
             Paystack did not return an email token for this subscription. Confirm cancellation on Paystack's hosted management page.
           </p>
           <a
-            href={manageLink}
+            href={safeExternalUrl(manageLink)}
             target="_blank"
             rel="noreferrer"
             className="inline-flex items-center gap-1.5 font-semibold text-[var(--mw-color-accent-primary)] hover:underline whitespace-nowrap"

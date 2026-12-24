@@ -62,7 +62,15 @@ function loadMemoryJobs(): JobRecord[] {
     } else {
       memoryJobs = [];
     }
-  } catch {
+  } catch (err) {
+    // Corrupt queue file: quarantine the evidence instead of silently wiping it,
+    // then surface the error loudly (the next save recreates an empty queue).
+    try {
+      fs.renameSync(JOBS_FILE, `${JOBS_FILE}.corrupt-${Date.now()}`);
+    } catch {
+      /* best-effort quarantine */
+    }
+    console.error(`[jobs] queue file ${JOBS_FILE} is corrupt and was quarantined:`, err instanceof Error ? err.message : String(err));
     memoryJobs = [];
   }
   return memoryJobs;
@@ -71,9 +79,18 @@ function loadMemoryJobs(): JobRecord[] {
 function saveMemoryJobs(): void {
   if (!memoryJobs) return;
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${JOBS_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(memoryJobs, null, 2), 'utf-8');
-  fs.renameSync(tmp, JOBS_FILE);
+  const tmp = `${JOBS_FILE}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(memoryJobs, null, 2), 'utf-8');
+    fs.renameSync(tmp, JOBS_FILE);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw err;
+  }
 }
 
 function rowToJob(row: Record<string, unknown>): JobRecord {
@@ -108,11 +125,18 @@ export async function enqueueJob(params: {
   delayMs?: number;
 }): Promise<{ id: string; duplicate: boolean }> {
   const id = `job-${crypto.randomBytes(5).toString('hex')}`;
-  const maxAttempts = Math.max(1, Math.min(20, params.maxAttempts ?? 5));
-  const runAfter = new Date(Date.now() + Math.max(0, params.delayMs ?? 0)).toISOString();
+  const requestedMaxRaw = params.maxAttempts;
+  const requestedMax = requestedMaxRaw !== undefined && Number.isFinite(requestedMaxRaw) ? requestedMaxRaw : 5;
+  const maxAttempts = Math.max(1, Math.min(20, requestedMax));
+  const delayRaw = params.delayMs;
+  const delayMs = delayRaw !== undefined && Number.isFinite(delayRaw) ? Math.max(0, delayRaw) : 0;
+  const runAfter = new Date(Date.now() + delayMs).toISOString();
   if (isPgEnabled()) {
     if (params.dedupeKey) {
-      const existing = await query<{ id: string }>(`SELECT id FROM meshwork_jobs WHERE dedupe_key = $1`, [params.dedupeKey]);
+      const existing = await query<{ id: string }>(
+        `SELECT id FROM meshwork_jobs WHERE dedupe_key = $1 AND tenant_id = $2 AND type = $3`,
+        [params.dedupeKey, params.tenantId, params.type]
+      );
       if (existing.rows[0]) return { id: existing.rows[0].id, duplicate: true };
     }
     try {
@@ -124,7 +148,10 @@ export async function enqueueJob(params: {
       return { id, duplicate: false };
     } catch (err) {
       if (params.dedupeKey) {
-        const existing = await query<{ id: string }>(`SELECT id FROM meshwork_jobs WHERE dedupe_key = $1`, [params.dedupeKey]);
+        const existing = await query<{ id: string }>(
+          `SELECT id FROM meshwork_jobs WHERE dedupe_key = $1 AND tenant_id = $2 AND type = $3`,
+          [params.dedupeKey, params.tenantId, params.type]
+        );
         if (existing.rows[0]) return { id: existing.rows[0].id, duplicate: true };
       }
       throw err;
@@ -132,7 +159,9 @@ export async function enqueueJob(params: {
   }
   const jobs = loadMemoryJobs();
   if (params.dedupeKey) {
-    const existing = jobs.find((j) => j.dedupeKey === params.dedupeKey);
+    const existing = jobs.find(
+      (j) => j.dedupeKey === params.dedupeKey && j.tenantId === params.tenantId && j.type === params.type
+    );
     if (existing) return { id: existing.id, duplicate: true };
   }
   const now = new Date().toISOString();
@@ -153,23 +182,33 @@ export async function enqueueJob(params: {
   return { id, duplicate: false };
 }
 
+function staleLeaseMs(): number {
+  const minutes = Number(process.env.JOB_STALE_LEASE_MIN || 30);
+  return Number.isFinite(minutes) && minutes > 0 ? minutes * 60_000 : 30 * 60_000;
+}
+
 async function recoverStaleJobs(): Promise<void> {
+  const cutoff = new Date(Date.now() - staleLeaseMs()).toISOString();
   if (isPgEnabled()) {
     await query(
-      `UPDATE meshwork_jobs SET status = 'pending', locked_at = NULL, locked_by = NULL, updated_at = now()
-       WHERE status = 'running' AND locked_at < now() - interval '5 minutes'`
+      `UPDATE meshwork_jobs SET status = 'pending', locked_at = NULL, locked_by = NULL, updated_at = now(), attempts = 0
+       WHERE status = 'running' AND locked_at < $1::timestamptz`,
+      [cutoff]
     );
     return;
   }
   const jobs = loadMemoryJobs();
   let changed = false;
+  const now = Date.now();
   for (const job of jobs) {
-    if (job.status === 'running') {
-      job.status = 'pending';
-      job.lockedAt = null;
-      job.lockedBy = null;
-      changed = true;
-    }
+    if (job.status !== 'running') continue;
+    const lockedAt = job.lockedAt ? new Date(job.lockedAt).getTime() : 0;
+    if (lockedAt > now - staleLeaseMs()) continue;
+    job.status = 'pending';
+    job.lockedAt = null;
+    job.lockedBy = null;
+    job.attempts = 0;
+    changed = true;
   }
   if (changed) saveMemoryJobs();
 }
@@ -258,6 +297,30 @@ async function failJob(job: JobRecord, error: unknown): Promise<void> {
   }
 }
 
+function keepLeaseAlive(job: JobRecord): () => void {
+  // Refresh the lease while the handler runs so a legitimate long-running job is
+  // never re-claimed by recoverStaleJobs (double-fire). A crashed worker stops
+  // heartbeating and the lease expires on its own.
+  const interval = Math.max(5_000, Math.min(staleLeaseMs() / 3, 30_000));
+  const timer = setInterval(() => {
+    try {
+      if (isPgEnabled()) {
+        query(
+          `UPDATE meshwork_jobs SET locked_at = now() WHERE id = $1 AND locked_by = $2`,
+          [job.id, WORKER_ID]
+        ).catch(() => undefined);
+      } else {
+        job.lockedAt = new Date().toISOString();
+        saveMemoryJobs();
+      }
+    } catch {
+      /* lease refresh is best-effort */
+    }
+  }, interval);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 /** Process currently due jobs once. Exported for tests and the worker loop. */
 export async function processDueJobs(limit = 10): Promise<{ processed: number; succeeded: number; failed: number }> {
   if (processing) return { processed: 0, succeeded: 0, failed: 0 };
@@ -273,6 +336,7 @@ export async function processDueJobs(limit = 10): Promise<{ processed: number; s
         failed += 1;
         continue;
       }
+      const heartbeat = keepLeaseAlive(job);
       try {
         await handler(job);
         await completeJob(job);
@@ -281,6 +345,8 @@ export async function processDueJobs(limit = 10): Promise<{ processed: number; s
         console.warn(`[jobs] ${job.type} ${job.id} attempt ${job.attempts} failed:`, err instanceof Error ? err.message : err);
         await failJob(job, err);
         failed += 1;
+      } finally {
+        heartbeat();
       }
     }
     return { processed: jobs.length, succeeded, failed };
@@ -292,10 +358,11 @@ export async function processDueJobs(limit = 10): Promise<{ processed: number; s
 export function startWorker(options?: { pollMs?: number }): void {
   if (workerTimer) return;
   const pollMs = options?.pollMs ?? Number(process.env.JOB_POLL_MS || 1500);
+  const safePollMs = Number.isFinite(pollMs) && pollMs > 0 ? Math.max(100, pollMs) : 1500;
   recoverStaleJobs().catch(() => undefined);
   workerTimer = setInterval(() => {
     processDueJobs(10).catch((err) => console.error('[jobs] poll error:', err instanceof Error ? err.message : err));
-  }, Math.max(100, pollMs));
+  }, safePollMs);
   workerTimer.unref?.();
 }
 
@@ -308,11 +375,12 @@ export async function stopWorker(): Promise<void> {
 
 export async function listJobs(params?: { tenantId?: string; status?: string; limit?: number }): Promise<JobRecord[]> {
   const limit = Math.min(200, Math.max(1, params?.limit ?? 50));
+  const tenantId = params?.tenantId;
   if (isPgEnabled()) {
     const clauses: string[] = [];
     const values: unknown[] = [];
-    if (params?.tenantId) {
-      values.push(params.tenantId);
+    if (tenantId !== undefined) {
+      values.push(tenantId);
       clauses.push(`tenant_id = $${values.length}`);
     }
     if (params?.status) {
@@ -325,14 +393,18 @@ export async function listJobs(params?: { tenantId?: string; status?: string; li
     return res.rows.map(rowToJob);
   }
   return loadMemoryJobs()
-    .filter((j) => (!params?.tenantId || j.tenantId === params.tenantId) && (!params?.status || j.status === params.status))
+    .filter(
+      (j) =>
+        (tenantId === undefined || j.tenantId === tenantId) &&
+        (!params?.status || j.status === params.status)
+    )
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
     .slice(0, limit);
 }
 
 export async function jobStats(tenantId?: string): Promise<Record<string, number>> {
   if (isPgEnabled()) {
-    const res = tenantId
+    const res = tenantId !== undefined
       ? await query<{ status: string; count: string }>(
           `SELECT status, count(*)::text AS count FROM meshwork_jobs WHERE tenant_id = $1 GROUP BY status`,
           [tenantId]
@@ -344,7 +416,7 @@ export async function jobStats(tenantId?: string): Promise<Record<string, number
   }
   const out: Record<string, number> = { pending: 0, running: 0, done: 0, dead: 0, cancelled: 0 };
   for (const job of loadMemoryJobs()) {
-    if (!tenantId || job.tenantId === tenantId) out[job.status] = (out[job.status] || 0) + 1;
+    if (tenantId === undefined || job.tenantId === tenantId) out[job.status] = (out[job.status] || 0) + 1;
   }
   return out;
 }
