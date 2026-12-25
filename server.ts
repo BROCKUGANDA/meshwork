@@ -610,7 +610,8 @@ app.post('/api/v1/tasks/assist', async (req, res) => {
   const allSkills = state.categories.flatMap((c) => c.skills);
 
   try {
-    const interaction = await ai.interactions.create({
+    const interaction = await ai.interactions.create(
+      {
       model: 'gemini-helium',
       system_instruction:
         'You are the MESHWORK Task Specification Architect. Convert unstructured buyer requests into crisp, structured task specifications. Never invent a budget or deadline—return budgetUsd as null and ask clarifying questions for any missing commercial terms. Select requiredCapabilities ONLY from the allowed skills list provided.',
@@ -643,7 +644,9 @@ app.post('/api/v1/tasks/assist', async (req, res) => {
           ],
         },
       },
-    });
+      },
+      { timeout_ms: 20000 }
+    );
 
     const text = interaction.output_text?.trim();
     if (!text) return sendError(res, 502, 'Empty response from AI specification assistant.', 'AI_EMPTY');
