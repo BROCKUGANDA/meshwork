@@ -427,7 +427,7 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
       reputationScore: z.number().min(0).max(5).optional(),
     });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0]?.message || 'Invalid evaluator payload.', 'VALIDATION_ERROR');
+    if (!parsed.success) return sendError(res, 400, 'Please check the evaluator details.', 'VALIDATION_ERROR');
     if (!/^https?:\/\//i.test(parsed.data.endpointUrl)) return sendError(res, 400, 'Evaluator endpoint must be an HTTP(S) URL.', 'INVALID_ENDPOINT');
     const state = loadState();
     const secret = `evl_${crypto.randomBytes(24).toString('hex')}`;

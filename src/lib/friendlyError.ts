@@ -63,6 +63,7 @@ const FRIENDLY: Record<string, string> = {
   EVIDENCE_REQUIRED: 'Please attach evidence before continuing.',
   NOT_DELETABLE: 'This record cannot be deleted.',
   DUPLICATE: 'This record already exists.',
+  ALREADY_MEMBER: 'A member with that email is already invited or active in this organization.',
   DUPLICATE_PROPOSAL: 'You already have an open quotation on this assignment.',
   CONFLICT: 'The record changed underneath you - please refresh and try again.',
   NOT_FOUND: 'The record you tried to open was not found - please refresh and try again.',

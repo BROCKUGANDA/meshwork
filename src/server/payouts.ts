@@ -90,7 +90,7 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
       currency: z.string().trim().min(3).max(4).optional(),
     });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0]?.message || 'Invalid payout account.', 'VALIDATION_ERROR');
+    if (!parsed.success) return sendError(res, 400, 'Please check the payout account details.', 'VALIDATION_ERROR');
     const state = loadState();
     const rail = payoutRailForCountry(parsed.data.country, parsed.data.currency);
     const cfg = getPaystackConfig();
