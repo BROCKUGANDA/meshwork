@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type { CapabilityCategory, MarketplaceState, PublicMetrics } from './domain/types';
+import { getBillingPlan, planIdFromOrgPlan } from './domain/billing';
 import { ApiError, apiRequest } from './lib/api';
 import { LoginPage, type AuthPayload } from './pages/LoginPage';
 import { MwBrandGlyph } from './components/mw/MwMarks';
@@ -463,6 +464,8 @@ export default function App() {
           redirectTo={loginRedirect}
           onAuthenticated={handleAuthenticated}
           onBackToHome={() => navigate('/')}
+          onToast={showToast}
+          initialMode={normPathname === '/register' ? 'register' : undefined}
         />
       </MwErrorBoundary>
     );
@@ -658,8 +661,34 @@ export default function App() {
     );
   };
 
+  const trialUpgradeBanner = (() => {
+    if (!state) return null;
+    const org = state.organization;
+    if (!org?.trialStartAt || !org?.trialEndsAt) return null;
+    if (Date.now() < new Date(org.trialEndsAt).getTime()) return null;
+    const paid = (state.subscriptions || []).some((s) => {
+      if (s.status !== 'active') return false;
+      const plan = getBillingPlan(planIdFromOrgPlan(s.planId || ''));
+      return Boolean(plan && plan.monthlyPriceUsd > 0);
+    });
+    if (paid) return null;
+    return true;
+  })();
+
   return (
     <MwErrorBoundary name="workspace">
+      {trialUpgradeBanner && (
+        <div className="w-full bg-[var(--mw-color-danger)]/10 border-b border-[var(--mw-color-danger)]/30 px-4 py-2.5 text-xs font-medium text-[var(--mw-color-text-primary)] flex items-center justify-center gap-3 flex-wrap">
+          <span>Your 2-day trial has ended — upgrade to keep access to live collaboration.</span>
+          <button
+            type="button"
+            onClick={() => navigate('/app/billing')}
+            className="px-2.5 py-1 rounded-[8px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-[11px] font-semibold"
+          >
+            Upgrade now
+          </button>
+        </div>
+      )}
     <div className="min-h-screen flex bg-[var(--mw-color-background-primary)] text-[var(--mw-color-text-primary)]">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex flex-col w-[248px] shrink-0 border-r border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-inset)] sticky top-0 h-screen">
@@ -912,6 +941,21 @@ export default function App() {
             )}
           </div>
         </header>
+
+        {state && state.subscriptions.some((s) => s.status === 'past_due') && (
+          <div className="mx-4 sm:mx-8 mt-4 rounded-[10px] border border-[var(--mw-color-danger)]/40 bg-[var(--mw-color-danger)]/10 px-4 py-2.5 flex items-center justify-between gap-3 text-xs sm:text-sm">
+            <span className="text-[var(--mw-color-danger)] font-medium">
+              Payment failed - update card or lose access
+            </span>
+            <button
+              type="button"
+              onClick={() => navigate('/app/billing')}
+              className="mw-press rounded-[8px] border border-[var(--mw-color-danger)] px-3 py-1.5 text-[var(--mw-color-danger)] font-medium hover:bg-[var(--mw-color-danger)]/10 transition-colors"
+            >
+              Update billing
+            </button>
+          </div>
+        )}
 
         <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
           {renderMainContent()}

@@ -60,7 +60,7 @@ test('billing catalog matches the public pricing plans and add-ons', () => {
   assert.equal(getPlanAmountUsd(growth, 'annual'), 4900);
   assert.equal(getBillingAddon('verification_single')?.priceUsd, 299);
   assert.equal(getBillingAddon('api_credits_100k')?.grants.apiCalls, 100_000);
-  assert.equal(BILLING_ADDONS.length, 5);
+  assert.equal(BILLING_ADDONS.length, 10);
 });
 
 test('annual pricing equals ten monthly payments and period end advances a year', () => {

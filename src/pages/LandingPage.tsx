@@ -333,9 +333,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <MwButton
                       variant={plan.featured ? 'primary' : 'secondary'}
                       className="w-full"
-                      onClick={() => onEnterApp(`/app/billing?plan=${plan.id}`)}
+                      onClick={() => onEnterApp(plan.monthlyPriceUsd === 0 ? '/register' : `/app/billing?plan=${plan.id}`)}
                     >
-                      {plan.ctaLabel}
+                      {plan.monthlyPriceUsd === 0 ? 'Start free trial - 2 days' : plan.ctaLabel}
                     </MwButton>
                     <p className="text-[11px] text-[var(--mw-color-text-muted)] text-center">
                       {plan.monthlyPriceUsd === 0 ? 'No payment required' : 'Secure checkout with Paystack · annual option available'}

@@ -15,12 +15,21 @@ import { z } from 'zod';
 import {
   BILLING_ADDONS,
   BILLING_PLANS,
+  LIVE_WORKSPACE_STATUSES,
   computePeriodEnd,
+  effectivePlanEntitlements,
+  emailQuota,
+  exportQuota,
   formatPlanPrice,
   getBillingAddon,
   getBillingPlan,
   getPlanAmountUsd,
+  planByName,
+  seatLimit,
+  storageQuotaBytes,
   summarizeBillingRevenue,
+  trialActive,
+  workspaceLimit,
 } from '../domain/billing';
 import {
   buildAddonLedgerEntry,
@@ -56,6 +65,7 @@ import type {
   BillingPlan,
   BillingPlanId,
   ExecutionEvent,
+  LedgerEntry,
   MarketplaceState,
   PaymentPurpose,
   PaymentTransaction,
@@ -155,6 +165,11 @@ function grantsSummary(addon: BillingAddon): string {
   const parts: string[] = [];
   if (addon.grants.verificationRuns) parts.push(`+${addon.grants.verificationRuns} verification run(s)`);
   if (addon.grants.apiCalls) parts.push(`+${addon.grants.apiCalls.toLocaleString('en-US')} API calls`);
+  if (addon.grants.storageMb) parts.push(`+${addon.grants.storageMb.toLocaleString('en-US')} MB storage`);
+  if (addon.grants.seats) parts.push(`+${addon.grants.seats} seat(s)`);
+  if (addon.grants.emails) parts.push(`+${addon.grants.emails.toLocaleString('en-US')} emails`);
+  if (addon.grants.exports) parts.push(`+${addon.grants.exports} export(s)`);
+  if (addon.grants.workspacesActive) parts.push(`+${addon.grants.workspacesActive} active workspace(s)`);
   return parts.join(' and ') || 'account entitlement updated';
 }
 
@@ -247,6 +262,9 @@ async function finalizePaymentTransaction(
     state.billing.apiCallsIncluded = plan.includedApiCalls;
     state.billing.apiCallsUsed = 0;
     state.billing.apiCallsBilledOverage = 0;
+    state.billing.storageBytesUsed = 0;
+    state.billing.emailsSentThisCycle = 0;
+    state.billing.exportsRunThisCycle = 0;
 
     invoice = {
       id: `binv-${crypto.randomBytes(4).toString('hex')}`,
@@ -284,6 +302,52 @@ async function finalizePaymentTransaction(
       nowIso: now,
       reference: tx.reference,
     });
+  } else if (tx.purpose === 'overage') {
+    const draft = state.billingInvoices.find((inv) => inv.transactionId === tx.id && inv.kind === 'overage');
+    if (draft) {
+      draft.status = 'paid';
+      draft.paidAt = paidAt;
+      invoice = draft;
+    } else {
+      invoice = {
+        id: `binv-${crypto.randomBytes(4).toString('hex')}`,
+        invoiceNumber: nextInvoiceNumber(state, 'INV'),
+        organizationId: tx.organizationId,
+        kind: 'overage',
+        transactionId: tx.id,
+        status: 'paid',
+        currency: tx.currency,
+        amountUsd: tx.amountUsd,
+        taxUsd: 0,
+        totalUsd: tx.amountUsd,
+        paystackReference: tx.reference,
+        issuedAt: now,
+        paidAt,
+        lineItems: [{ label: 'Usage overage settlement', quantity: 1, unitUsd: tx.amountUsd, amountUsd: tx.amountUsd }],
+      };
+    }
+    for (const line of invoice.lineItems) {
+      const meter = String(line.label).replace(/^Usage overage — /, '');
+      if (meter && meter !== line.label) {
+        delete state.billing.overageUsd[meter];
+        delete state.billing.overageUnits[meter];
+      }
+    }
+    ledgerEntry = {
+      id: `LED-OVG-${crypto.randomBytes(4).toString('hex')}`,
+      idempotencyKey: `billing:overage:${tx.reference}`,
+      contractId: tx.organizationId,
+      txType: 'overage' as const,
+      debitAccount: 'asset:paystack_clearing',
+      creditAccount: 'revenue:overage_usage',
+      amountUsd: Math.round(tx.amountUsd * 100) / 100,
+      currency: 'USD' as const,
+      provider: tx.mode === 'live' ? 'Paystack' : 'Paystack (Test Mode)',
+      jurisdiction: 'Global',
+      description: `Usage overage settlement (${tx.reference})`,
+      timestamp: now,
+      reconciled: tx.mode === 'live',
+    } as LedgerEntry;
   } else {
     const addon = getBillingAddon(tx.addonId || '');
     if (!addon) throw new Error(`Unknown add-on on transaction ${tx.reference}`);
@@ -292,6 +356,21 @@ async function finalizePaymentTransaction(
     }
     if (addon.grants.apiCalls) {
       state.billing.apiCreditsRemaining += addon.grants.apiCalls;
+    }
+    if (addon.grants.storageMb) {
+      state.billing.storageGrantedMb += addon.grants.storageMb;
+    }
+    if (addon.grants.seats) {
+      state.billing.seatsGranted += addon.grants.seats;
+    }
+    if (addon.grants.emails) {
+      state.billing.emailsGranted += addon.grants.emails;
+    }
+    if (addon.grants.exports) {
+      state.billing.exportsGranted += addon.grants.exports;
+    }
+    if (addon.grants.workspacesActive) {
+      state.billing.workspacesGranted += addon.grants.workspacesActive;
     }
     const prefix = 'ADD';
     invoice = {
@@ -345,10 +424,10 @@ async function finalizePaymentTransaction(
     tx.mode === 'live' ? 'Paystack Webhook' : 'Paystack Test Simulator',
     'billing.payment_confirmed',
     tx.reference,
-    `${invoice.invoiceNumber}: $${tx.amountUsd.toLocaleString()} confirmed for ${plan?.name || addon?.name} (${tx.mode} mode, source: ${params.source}).`,
+    `${invoice.invoiceNumber}: $${tx.amountUsd.toLocaleString()} confirmed for ${plan?.name || addon?.name || 'Usage overage settlement'} (${tx.mode} mode, source: ${params.source}).`,
   );
   pushNotification(state, {
-    title: isSubscription ? `Subscription active — ${plan?.name}` : `Add-on purchased — ${addon?.name}`,
+    title: isSubscription ? `Subscription active — ${plan?.name}` : `Add-on purchased — ${addon?.name || 'Usage overage settlement'}`,
     body: `Payment of $${tx.amountUsd.toLocaleString()} (${tx.reference}) was confirmed in ${modeLabel}. Invoice ${invoice.invoiceNumber} is paid.`,
     category: 'payment',
     targetRoute: '/app/billing',
@@ -361,7 +440,7 @@ async function finalizePaymentTransaction(
     state,
     'billing.payment_confirmed',
     {
-      summary: `${plan?.name || addon?.name} payment confirmed ($${tx.amountUsd.toLocaleString()} ${tx.currency})`,
+      summary: `${plan?.name || addon?.name || 'Usage overage settlement'} payment confirmed ($${tx.amountUsd.toLocaleString()} ${tx.currency})`,
       reference: tx.reference,
       purpose: tx.purpose,
       planId: tx.planId,
@@ -377,7 +456,11 @@ async function finalizePaymentTransaction(
 
   await safeEmail(() =>
     dispatchEmail(state, {
-      eventType: isSubscription ? 'billing.subscription.activated' : 'billing.addon.purchased',
+      eventType: isSubscription
+        ? 'billing.subscription.activated'
+        : tx.purpose === 'overage'
+        ? 'billing.payment_received'
+        : 'billing.addon.purchased',
       to: recipientsFor(state, 'billing'),
       resourceId: tx.reference,
       idempotencyKey: `billing:${tx.reference}:receipt`,
@@ -397,6 +480,7 @@ async function finalizePaymentTransaction(
           }
         : {
             addonName: addon?.name,
+            itemName: addon?.name || 'Usage overage settlement',
             amount: tx.amountUsd,
             modeLabel,
             grantSummary: addon ? grantsSummary(addon) : '',
@@ -461,6 +545,9 @@ async function activateZeroDollarPlan(state: MarketplaceState, plan: BillingPlan
   state.billing.apiCallsIncluded = plan.includedApiCalls;
   state.billing.apiCallsUsed = 0;
   state.billing.apiCallsBilledOverage = 0;
+  state.billing.storageBytesUsed = 0;
+  state.billing.emailsSentThisCycle = 0;
+  state.billing.exportsRunThisCycle = 0;
 
   pushAudit(state, 'Billing Desk', 'billing.plan_switched', plan.id, `Switched organization to ${plan.name} (no-charge plan).`);
   pushNotification(state, {
@@ -619,6 +706,9 @@ async function processSubscriptionRenewal(
     state.billing.apiCallsIncluded = plan.includedApiCalls;
     state.billing.apiCallsUsed = 0;
     state.billing.apiCallsBilledOverage = 0;
+    state.billing.storageBytesUsed = 0;
+    state.billing.emailsSentThisCycle = 0;
+    state.billing.exportsRunThisCycle = 0;
   }
 
   pushAudit(
@@ -664,13 +754,81 @@ export class QuotaExceededError extends Error {
 
 export function consumeVerificationRun(state: MarketplaceState): void {
   if (state.billing.verificationRunsRemaining <= 0) {
+    // Trial tenants run on the trial plan's full entitlement while the trial is
+    // active: allow up to the effective plan's included runs before failing.
+    const entitlements = effectivePlanEntitlements(state);
+    if (state.billing.verificationRunsUsed < entitlements.includedVerificationRuns && trialActive(state)) {
+      state.billing.verificationRunsUsed += 1;
+      return;
+    }
+    // Prepaid verification-run packs cover overage before the hard gate.
+    if (state.billing.verificationRunsGranted > 0) {
+      state.billing.verificationRunsGranted -= 1;
+      state.billing.verificationRunsUsed += 1;
+      return;
+    }
+    recordOverage(state, 'verification_runs', 1, overageUnitUsd('verification_runs'));
     throw new QuotaExceededError(
-      'No verification runs remaining on this plan. Purchase a verification add-on in Billing & Plans to continue.',
-      'VERIFICATION_RUNS_EXHAUSTED'
+      `PAYMENT_REQUIRED: no prepaid verification runs left. Purchase a verification add-on or credit pack at ${purchaseBillingUrl()} to continue.`,
+      'PAYMENT_REQUIRED'
     );
   }
   state.billing.verificationRunsRemaining -= 1;
   state.billing.verificationRunsUsed += 1;
+}
+
+/** Billing & Plans purchase/upgrade URL surfaced in PAYMENT_REQUIRED errors. */
+export function purchaseBillingUrl(): string {
+  return `${getAppUrl()}/app/billing`;
+}
+
+const METER_GRANT_KEYS: Record<string, keyof BillingAddon['grants']> = {
+  api_calls: 'apiCalls',
+  verification_runs: 'verificationRuns',
+  storage_mb: 'storageMb',
+  emails: 'emails',
+  exports: 'exports',
+  seats: 'seats',
+  workspaces: 'workspacesActive',
+};
+
+/** Cheapest catalog pack unit price for a meter (USD per unit), 0 when unpriced. */
+export function overageUnitUsd(meter: string): number {
+  const grantKey = METER_GRANT_KEYS[meter];
+  if (!grantKey) return 0;
+  let cheapest = 0;
+  for (const addon of BILLING_ADDONS) {
+    const units = (addon.grants as Record<string, number | undefined>)[grantKey];
+    if (!units || units <= 0 || !Number.isFinite(addon.priceUsd)) continue;
+    const unit = addon.priceUsd / units;
+    if (cheapest === 0 || unit < cheapest) cheapest = unit;
+  }
+  return Math.round(cheapest * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Record a billable overage line (USD per meter) when prepaid packs are
+ * exhausted; the draft overage invoice route settles these arrears.
+ */
+export function recordOverage(state: MarketplaceState, meter: string, units: number, unitUsd: number): void {
+  const n = Math.max(1, Math.round(units));
+  state.billing.overageUnits[meter] = (state.billing.overageUnits[meter] || 0) + n;
+  const usd = n * (Number.isFinite(unitUsd) ? unitUsd : 0);
+  state.billing.overageUsd[meter] = (state.billing.overageUsd[meter] || 0) + usd;
+}
+
+/** Verification-run units available before the hard gate (plan pool + prepaid packs + trial virtual entitlement). */
+export function verificationRunsAvailable(state: MarketplaceState): number {
+  const pool = Math.max(0, state.billing.verificationRunsRemaining) + Math.max(0, state.billing.verificationRunsGranted);
+  try {
+    if (trialActive(state)) {
+      const entitlements = effectivePlanEntitlements(state);
+      return Math.max(pool, entitlements.includedVerificationRuns - Math.max(0, state.billing.verificationRunsUsed));
+    }
+  } catch {
+    /* fall through to pool */
+  }
+  return pool;
 }
 
 /**
@@ -682,16 +840,146 @@ export function consumeApiCall(state: MarketplaceState): { source: 'included' | 
     state.billing.apiCallsUsed += 1;
     return { source: 'included' };
   }
+  // Trial tenants run on the trial plan's full API entitlement while active.
+  if (trialActive(state) && state.billing.apiCallsUsed < effectivePlanEntitlements(state).includedApiCalls) {
+    state.billing.apiCallsUsed += 1;
+    return { source: 'included' };
+  }
   if (state.billing.apiCreditsRemaining > 0) {
     state.billing.apiCreditsRemaining -= 1;
     state.billing.apiCallsUsed += 1;
     state.billing.apiCallsBilledOverage += 1;
     return { source: 'credits' };
   }
+  recordOverage(state, 'api_calls', 1, overageUnitUsd('api_calls'));
   throw new QuotaExceededError(
-    'API call quota exhausted. Purchase an API credit pack in Billing & Plans or upgrade your plan.',
-    'API_QUOTA_EXCEEDED'
+    `PAYMENT_REQUIRED: API call quota exhausted. Purchase an API credit pack or upgrade your plan at ${purchaseBillingUrl()} to continue.`,
+    'PAYMENT_REQUIRED'
   );
+}
+
+/** Plan attached to the organization right now (fallback: free tier). */
+export function currentBillingPlan(state: MarketplaceState): BillingPlan {
+  if (trialActive(state)) {
+    return getBillingPlan('enterprise_growth') || getBillingPlan('operator_exchange')!;
+  }
+  return planByName(state.organization.plan) || getBillingPlan('operator_exchange')!;
+}
+
+export function seatLimitFor(state: MarketplaceState): number {
+  const plan = currentBillingPlan(state);
+  return seatLimit(plan, state.billing.seatsGranted);
+}
+
+export function storageQuotaBytesFor(state: MarketplaceState): number {
+  const plan = currentBillingPlan(state);
+  return storageQuotaBytes(plan, state.billing.storageGrantedMb);
+}
+
+export function emailQuotaFor(state: MarketplaceState): number {
+  const plan = currentBillingPlan(state);
+  return emailQuota(plan, state.billing.emailsGranted);
+}
+
+export function exportQuotaFor(state: MarketplaceState): number {
+  const plan = currentBillingPlan(state);
+  return exportQuota(plan, state.billing.exportsGranted);
+}
+
+export function workspaceLimitFor(state: MarketplaceState): number {
+  const plan = currentBillingPlan(state);
+  return workspaceLimit(plan, state.billing.workspacesGranted);
+}
+
+export function liveWorkspaces(state: MarketplaceState): number {
+  return state.workspaces.filter((w) => LIVE_WORKSPACE_STATUSES.includes(w.status)).length;
+}
+
+function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+  return `${bytes} B`;
+}
+
+const UPGRADE_PROMPT = 'upgrade your plan';
+
+/** Meter one artifact upload; throws 403-class quota error over the plan+add-on storage quota. */
+export function consumeStorageUpload(state: MarketplaceState, bytes: number): void {
+  const quota = storageQuotaBytesFor(state);
+  if (state.billing.storageBytesUsed + bytes > quota) {
+    throw new QuotaExceededError(
+      `Storage quota exceeded: ${fmtBytes(state.billing.storageBytesUsed)} of ${fmtBytes(quota)} used this cycle. Free up storage or ${UPGRADE_PROMPT} to keep uploading deliverables.`,
+      'UPGRADE_REQUIRED'
+    );
+  }
+  state.billing.storageBytesUsed += bytes;
+}
+
+/** Meter one audit export run; throws over the plan+add-on export quota. */
+export function consumeExportRun(state: MarketplaceState): void {
+  const quota = exportQuotaFor(state);
+  if (state.billing.exportsRunThisCycle >= quota) {
+    throw new QuotaExceededError(
+      `Export quota exceeded: ${state.billing.exportsRunThisCycle} of ${quota} exports used this cycle. Purchase an export add-on or ${UPGRADE_PROMPT} to export again.`,
+      'UPGRADE_REQUIRED'
+    );
+  }
+  state.billing.exportsRunThisCycle += 1;
+}
+
+/** Reserve one organization seat for an invite; throws SEAT_LIMIT over the plan+add-on seat limit. */
+export function assertSeatAvailable(state: MarketplaceState, extraMembers = 1): void {
+  const limit = seatLimitFor(state);
+  if (state.organization.members.length + extraMembers > limit) {
+    throw new QuotaExceededError(
+      `Seat limit reached: ${state.organization.members.length} of ${limit} seats used. Remove a member or ${UPGRADE_PROMPT} to add more named workspace members.`,
+      'SEAT_LIMIT'
+    );
+  }
+}
+
+/** Reserve one active-workspace slot before awarding a contract; throws over the plan+add-on workspace limit. */
+export function assertWorkspaceSlot(state: MarketplaceState): void {
+  const limit = workspaceLimitFor(state);
+  const live = liveWorkspaces(state);
+  state.billing.activeWorkspaces = live;
+  if (live >= limit) {
+    throw new QuotaExceededError(
+      `Active workspace limit reached: ${live} of ${limit} active workspaces. Complete or pause a workspace or ${UPGRADE_PROMPT} to run more collaborations.`,
+      'UPGRADE_REQUIRED'
+    );
+  }
+}
+
+/** True when the cycle email meter is below the plan+add-on email quota. */
+export function emailQuotaRemaining(state: MarketplaceState): number {
+  const quota = emailQuotaFor(state);
+  return Math.max(0, quota - state.billing.emailsSentThisCycle);
+}
+
+export function meterEmailSent(state: MarketplaceState): void {
+  state.billing.emailsSentThisCycle += 1;
+}
+
+/** HTTP 403 quota error body: QUOTA_EXCEEDED (or SEAT_LIMIT) with the upgrade prompt code. */
+export function sendQuotaError(res: Response, err: QuotaExceededError, code = 'QUOTA_EXCEEDED'): void {
+  // Credits-ledger insufficiency (prepaid packs exhausted) is PAYMENT_REQUIRED 402
+  // with a purchase URL; plan-limit refusals stay UPGRADE_REQUIRED 403.
+  if (err.code === 'PAYMENT_REQUIRED') {
+    res.status(402).json({
+      error: err.message,
+      code: 'PAYMENT_REQUIRED',
+      purchaseUrl: purchaseBillingUrl(),
+      traceId: res.getHeader('X-Request-Id') || undefined,
+    });
+    return;
+  }
+  res.status(403).json({
+    error: err.message,
+    code,
+    upgradeCode: 'UPGRADE_REQUIRED',
+    traceId: res.getHeader('X-Request-Id') || undefined,
+  });
 }
 
 async function handlePaystackWebhookEvent(
@@ -944,6 +1232,9 @@ async function handlePaystackWebhookEvent(
         if (fallback) {
           state.billing.verificationRunsRemaining = fallback.includedVerificationRuns;
           state.billing.apiCallsIncluded = fallback.includedApiCalls;
+          state.billing.storageBytesUsed = 0;
+          state.billing.emailsSentThisCycle = 0;
+          state.billing.exportsRunThisCycle = 0;
         }
       }
       pushAudit(state, 'Paystack Webhook', 'billing.subscription_disabled', sub.id, `${sub.planName} subscription disabled at Paystack.`);
@@ -1062,8 +1353,16 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
         apiCallsRemainingIncluded: Math.max(0, state.billing.apiCallsIncluded - state.billing.apiCallsUsed),
         apiCreditsRemaining: state.billing.apiCreditsRemaining,
         apiCallsBilledOverage: state.billing.apiCallsBilledOverage,
-        seatsIncluded: planFromOrg.includedSeats,
+        seatsIncluded: seatLimit(planFromOrg, state.billing.seatsGranted),
         seatsUsed: state.organization.members.length,
+        storageBytesUsed: state.billing.storageBytesUsed,
+        storageQuotaBytes: storageQuotaBytes(planFromOrg, state.billing.storageGrantedMb),
+        emailsSentThisCycle: state.billing.emailsSentThisCycle,
+        emailsIncluded: emailQuota(planFromOrg, state.billing.emailsGranted),
+        exportsRunThisCycle: state.billing.exportsRunThisCycle,
+        exportsIncluded: exportQuota(planFromOrg, state.billing.exportsGranted),
+        activeWorkspaces: liveWorkspaces(state),
+        workspacesIncluded: workspaceLimit(planFromOrg, state.billing.workspacesGranted),
       },
       transactions: state.paymentTransactions.slice(0, 60),
       invoices: state.billingInvoices.slice(0, 80),
@@ -1080,7 +1379,7 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
   const CheckoutSchema = z.object({
     planId: z.enum(['operator_exchange', 'enterprise_growth', 'verification_api']).optional(),
     addonId: z
-      .enum(['verification_single', 'verification_multi', 'compliance_pack', 'api_credits_100k', 'api_credits_500k'])
+      .enum(['verification_single', 'verification_multi', 'compliance_pack', 'api_credits_100k', 'api_credits_500k', 'storage_50gb', 'seats_10', 'email_5k', 'export_50', 'workspace_5'])
       .optional(),
     interval: z.enum(['monthly', 'annual']).optional(),
     email: z.string().email().optional(),
@@ -1372,6 +1671,91 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
     saveState(state);
     broadcastEvent({ type: 'billing.subscription_cancelled', summary: `${sub.planName} set to cancel at period end`, timestamp: now });
     res.json({ subscription: sub, manageLink: manageLink || null });
+  });
+
+
+  // ========== Usage overage invoicing ==========
+  app.post('/api/v1/billing/overage-invoice', async (req, res) => {
+    const state = loadState();
+    const meters = Object.keys(state.billing.overageUsd || {}).filter((m) => (state.billing.overageUsd[m] || 0) > 0);
+    if (meters.length === 0) {
+      return sendError(res, 409, 'No billable usage overage outstanding.', 'NO_OVERAGE_OUTSTANDING');
+    }
+    const cfg = getPaystackConfig();
+    const totalUsd = Math.round(meters.reduce((sum, m) => sum + (state.billing.overageUsd[m] || 0), 0) * 100) / 100;
+    if (!Number.isFinite(totalUsd) || totalUsd <= 0) {
+      return sendError(res, 409, 'Billable overage total is not payable.', 'NO_OVERAGE_OUTSTANDING');
+    }
+    let amountSubunit: number;
+    try {
+      amountSubunit = usdToPaystackAmount(totalUsd, cfg.currency, cfg.fxRates);
+    } catch (err) {
+      return sendError(res, 400, err instanceof Error ? err.message : 'Unable to convert overage amount.', 'PAYSTACK_CURRENCY_ERROR');
+    }
+    const now = new Date().toISOString();
+    const reference = `MW-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const tx: PaymentTransaction = {
+      id: `ptx-${crypto.randomBytes(4).toString('hex')}`,
+      reference,
+      organizationId: state.organization.id,
+      purpose: 'overage',
+      amountUsd: totalUsd,
+      currency: cfg.currency,
+      paystackAmountSubunit: amountSubunit,
+      status: 'pending',
+      mode: cfg.mode,
+      provider: 'paystack',
+      customerEmail: billingEmail(state),
+      metadata: { purpose: 'overage', organizationId: state.organization.id },
+      verificationStatus: 'unverified',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const lineItems = meters.map((m) => {
+      const amountUsd = state.billing.overageUsd[m] || 0;
+      const units = state.billing.overageUnits[m] || 0;
+      return {
+        label: `Usage overage — ${m}`,
+        quantity: units > 0 ? units : 1,
+        unitUsd: units > 0 ? Math.round((amountUsd / units) * 100) / 100 : amountUsd,
+        amountUsd,
+      };
+    });
+    const draft: BillingInvoice = {
+      id: `binv-${crypto.randomBytes(4).toString('hex')}`,
+      invoiceNumber: nextInvoiceNumber(state, 'INV'),
+      organizationId: state.organization.id,
+      kind: 'overage',
+      transactionId: tx.id,
+      status: 'open',
+      currency: cfg.currency,
+      amountUsd: totalUsd,
+      taxUsd: 0,
+      totalUsd: totalUsd,
+      paystackReference: reference,
+      issuedAt: now,
+      lineItems,
+    };
+    state.billingInvoices.unshift(draft);
+    if (state.billingInvoices.length > 200) state.billingInvoices = state.billingInvoices.slice(0, 200);
+    pushAudit(state, 'Billing Desk', 'billing.overage_invoice_drafted', draft.invoiceNumber, `Draft overage invoice ${draft.invoiceNumber} for $${totalUsd.toLocaleString()} across ${meters.length} meter(s).`);
+    saveState(state);
+    const overageAddon = {
+      id: 'overage_settlement',
+      name: 'Usage overage settlement',
+      category: 'api' as const,
+      description: 'Settlement of billable usage overage arrears.',
+      priceUsd: totalUsd,
+      unitLabel: 'settlement',
+      grants: {},
+    } as unknown as BillingAddon;
+    return initializeCheckout(state, tx, {
+      addon: overageAddon,
+      customerEmail: billingEmail(state),
+      cfg,
+      res,
+      broadcastEvent,
+    });
   });
 
   // ========== Paystack webhook (raw body + signature verification) ==========

@@ -489,6 +489,16 @@ export function buildAddonLedgerEntry(params: {
       ? 'liability:unearned_api_credits'
       : params.addon.category === 'verification'
       ? 'revenue:verification_services'
+      : params.addon.category === 'storage'
+      ? 'liability:unearned_storage'
+      : params.addon.category === 'email'
+      ? 'liability:unearned_email'
+      : params.addon.category === 'exports'
+      ? 'liability:unearned_exports'
+      : params.addon.category === 'seats'
+      ? 'revenue:seats'
+      : params.addon.category === 'workspace'
+      ? 'revenue:workspaces'
       : 'revenue:compliance_packs';
   return {
     id: `LED-${params.invoiceNumber}-ADDON`,

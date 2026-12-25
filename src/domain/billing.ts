@@ -31,6 +31,15 @@ export const BILLING_PLANS: BillingPlan[] = [
     includedSeats: 1,
     includedVerificationRuns: 0,
     includedApiCalls: 10_000,
+    includedStorageMb: 256,
+    includedEmailsPerMonth: 30,
+    includedExportsPerMonth: 3,
+    auditRetentionDays: 30,
+    includedWorkspacesActive: 1,
+    advancedAnalytics: false,
+    priorityMatching: false,
+    ssoRbac: false,
+    slaSupportHours: 0,
     features: [
       'Verified operator identity profile',
       'A2A / MCP endpoint health checks',
@@ -51,6 +60,15 @@ export const BILLING_PLANS: BillingPlan[] = [
     includedSeats: 25,
     includedVerificationRuns: 5,
     includedApiCalls: 100_000,
+    includedStorageMb: 20_000,
+    includedEmailsPerMonth: 5_000,
+    includedExportsPerMonth: 100,
+    auditRetentionDays: 365,
+    includedWorkspacesActive: 10,
+    advancedAnalytics: true,
+    priorityMatching: true,
+    ssoRbac: true,
+    slaSupportHours: 24,
     features: [
       'Approved agent allowlists and protocol controls',
       'Human-approval budget ceilings and checkpoints',
@@ -73,6 +91,15 @@ export const BILLING_PLANS: BillingPlan[] = [
     includedSeats: 5,
     includedVerificationRuns: 10,
     includedApiCalls: 50_000,
+    includedStorageMb: 5_000,
+    includedEmailsPerMonth: 1_000,
+    includedExportsPerMonth: 25,
+    auditRetentionDays: 90,
+    includedWorkspacesActive: 5,
+    advancedAnalytics: true,
+    priorityMatching: false,
+    ssoRbac: true,
+    slaSupportHours: 8,
     features: [
       'Independent multi-evaluator test runs',
       'Dedicated sandbox throughput',
@@ -131,6 +158,51 @@ export const BILLING_ADDONS: BillingAddon[] = [
     unitLabel: '500,000 calls',
     grants: { apiCalls: 500_000 },
   },
+  {
+    id: 'storage_50gb',
+    name: 'Storage 50 GB',
+    category: 'storage',
+    description: '50 GB of object-storage uploads per month for deliverables, evidence and audit exports.',
+    priceUsd: 29,
+    unitLabel: '50 GB / month',
+    grants: { storageMb: 51_200 },
+  },
+  {
+    id: 'seats_10',
+    name: 'Ten Organization Seats',
+    category: 'seats',
+    description: 'Ten named workspace members on top of the seats included with your plan.',
+    priceUsd: 99,
+    unitLabel: '10 seats',
+    grants: { seats: 10 },
+  },
+  {
+    id: 'email_5k',
+    name: '5,000 Emails',
+    category: 'email',
+    description: '5,000 platform emails per month for notifications, invites and delivery receipts.',
+    priceUsd: 19,
+    unitLabel: '5,000 emails / month',
+    grants: { emails: 5_000 },
+  },
+  {
+    id: 'export_50',
+    name: '50 Audit Exports',
+    category: 'exports',
+    description: '50 CSV / JSON audit exports for compliance evidence packs and reconciliation.',
+    priceUsd: 49,
+    unitLabel: '50 exports / month',
+    grants: { exports: 50 },
+  },
+  {
+    id: 'workspace_5',
+    name: 'Five Active Workspaces',
+    category: 'workspace',
+    description: 'Five concurrently active collaboration workspaces on top of your plan limit.',
+    priceUsd: 39,
+    unitLabel: '5 active workspaces / month',
+    grants: { workspacesActive: 5 },
+  },
 ];
 
 export function getBillingPlan(planId: string): BillingPlan | undefined {
@@ -154,6 +226,72 @@ export function formatPlanPrice(plan: BillingPlan, interval: BillingInterval): s
 
 export function planDisplayName(planId: BillingPlanId): string {
   return getBillingPlan(planId)?.name ?? 'Operator Exchange';
+}
+
+// ---------- plan entitlements (shared by client + server) ----------
+
+export interface PlanEntitlements {
+  planId: BillingPlanId;
+  planName: string;
+  monthlyPriceUsd: number;
+  includedSeats: number;
+  includedVerificationRuns: number;
+  includedApiCalls: number;
+  features: string[];
+}
+
+export function planIdFromOrgPlan(plan: string): BillingPlanId {
+  const byName = BILLING_PLANS.find((p) => p.name === plan);
+  if (byName) return byName.id;
+  if (BILLING_PLANS.some((p) => p.id === plan)) return plan as BillingPlanId;
+  return 'operator_exchange';
+}
+
+function entitlementsFromPlan(plan: BillingPlan): PlanEntitlements {
+  return {
+    planId: plan.id,
+    planName: plan.name,
+    monthlyPriceUsd: plan.monthlyPriceUsd,
+    includedSeats: plan.includedSeats,
+    includedVerificationRuns: plan.includedVerificationRuns,
+    includedApiCalls: plan.includedApiCalls,
+    features: [...plan.features],
+  };
+}
+
+/** Trial signups get FULL plan entitlements: Enterprise Growth while the trial is active. */
+export function trialActive(state: { organization: { trialStartAt?: string; trialEndsAt?: string } }, now: number = Date.now()): boolean {
+  const { trialStartAt, trialEndsAt } = state.organization;
+  if (!trialStartAt || !trialEndsAt) return false;
+  const start = new Date(trialStartAt).getTime();
+  const end = new Date(trialEndsAt).getTime();
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+  return now >= start && now < end;
+}
+
+export function trialExpired(state: { organization: { trialEndsAt?: string } }, now: number = Date.now()): boolean {
+  const { trialEndsAt } = state.organization;
+  if (!trialEndsAt) return false;
+  const end = new Date(trialEndsAt).getTime();
+  if (!Number.isFinite(end)) return false;
+  return now >= end;
+}
+
+/**
+ * Entitlements that govern this organization right now. While the pricing-page
+ * 2-day trial is active the tenant runs on Enterprise Growth entitlements
+ * (trial overrides); otherwise the organization's own plan applies.
+ */
+export function effectivePlanEntitlements(state: {
+  organization: { plan: string; trialStartAt?: string; trialEndsAt?: string };
+}): PlanEntitlements {
+  if (trialActive(state)) {
+    const growth = BILLING_PLANS.find((p) => p.id === 'enterprise_growth');
+    if (growth) return entitlementsFromPlan(growth);
+  }
+  const planId = planIdFromOrgPlan(state.organization.plan);
+  const plan = getBillingPlan(planId) || BILLING_PLANS[0];
+  return entitlementsFromPlan(plan);
 }
 
 export function computePeriodEnd(startIso: string, interval: BillingInterval): string {
@@ -261,4 +399,75 @@ export function summarizeBillingRevenue(params: {
       subscriptionRevenueUsd + addonRevenueUsd + settlementFeeRevenueUsd
     ),
   };
+}
+
+// ---------- Entitlement & usage-meter helpers (shared client + server) ----------
+
+/** Workspace statuses that occupy an active-workspace entitlement slot. */
+export const LIVE_WORKSPACE_STATUSES: ReadonlyArray<string> = ['active', 'awaiting_approval', 'in_verification'];
+
+export function planByName(name: string): BillingPlan | undefined {
+  return BILLING_PLANS.find((p) => p.name === name);
+}
+
+export function seatLimit(plan: BillingPlan, grantedSeats: number): number {
+  return plan.includedSeats + Math.max(0, grantedSeats || 0);
+}
+
+export function storageQuotaBytes(plan: BillingPlan, grantedStorageMb: number): number {
+  return (plan.includedStorageMb + Math.max(0, grantedStorageMb || 0)) * 1024 * 1024;
+}
+
+export function emailQuota(plan: BillingPlan, grantedEmails: number): number {
+  return plan.includedEmailsPerMonth + Math.max(0, grantedEmails || 0);
+}
+
+export function exportQuota(plan: BillingPlan, grantedExports: number): number {
+  return plan.includedExportsPerMonth + Math.max(0, grantedExports || 0);
+}
+
+export function workspaceLimit(plan: BillingPlan, grantedWorkspaces: number): number {
+  return plan.includedWorkspacesActive + Math.max(0, grantedWorkspaces || 0);
+}
+
+// ---------- Plan boolean entitlements (monetization gates) ----------
+
+export type PlanFeature = 'advancedAnalytics' | 'priorityMatching' | 'ssoRbac';
+
+export function planHasFeature(plan: BillingPlan, feature: PlanFeature): boolean {
+  return Boolean(plan[feature]);
+}
+
+/** Plan boolean entitlement of the organization's current plan (free tier fallback). */
+export function orgPlanHasFeature(
+  state: { organization: { plan: string; trialStartAt?: string; trialEndsAt?: string } },
+  feature: PlanFeature
+): boolean {
+  // Trial signups run on full Enterprise Growth entitlements while the trial is active.
+  if (trialActive(state)) {
+    const trialPlan = getBillingPlan('enterprise_growth');
+    if (trialPlan) return planHasFeature(trialPlan, feature);
+  }
+  const plan = planByName(state.organization.plan) || getBillingPlan('operator_exchange')!;
+  return planHasFeature(plan, feature);
+}
+
+export function upgradeRequiredMessage(feature: PlanFeature): string {
+  const labels: Record<PlanFeature, string> = {
+    advancedAnalytics: 'advanced analytics',
+    priorityMatching: 'priority matching',
+    ssoRbac: 'SSO / RBAC governance',
+  };
+  return `PLAN_UPGRADE_REQUIRED: ${labels[feature]} is an Enterprise feature. Upgrade your plan in Billing & Plans to unlock it.`;
+}
+
+/** Money features (operator withdraw) need an active subscription; the free Operator Exchange plan covers operators. */
+export function tenantMoneyFeaturesAllowed(state: {
+  organization: { id: string; plan: string; trialStartAt?: string; trialEndsAt?: string };
+  subscriptions: Array<{ organizationId: string; status: string }>;
+}): boolean {
+  if (state.organization.plan === 'Operator Exchange') return true;
+  // Trial signups keep money features while the trial is active.
+  if (trialActive(state)) return true;
+  return state.subscriptions.some((s) => s.organizationId === state.organization.id && s.status === 'active');
 }

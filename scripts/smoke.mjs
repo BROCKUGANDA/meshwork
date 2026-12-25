@@ -121,7 +121,7 @@ await step('Billing baseline', async () => {
   baseline = summary.body;
   baselineState = (await api('/api/v1/state')).body;
   check(Array.isArray(baseline.plans) && baseline.plans.length === 3, 'three pricing plans exposed');
-  check(Array.isArray(baseline.addons) && baseline.addons.length === 5, 'five monetized add-ons exposed');
+  check(Array.isArray(baseline.addons) && baseline.addons.length === 10, 'monetized add-ons exposed');
   const plans = await api('/api/v1/billing/plans');
   check(plans.status === 200 && plans.body.paystack.mode === 'test', 'public plan catalog reports Test Mode without live key');
 });

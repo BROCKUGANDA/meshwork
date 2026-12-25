@@ -88,7 +88,9 @@ const SCHEMA_STATEMENTS = [
     name text NOT NULL,
     plan text NOT NULL DEFAULT 'Operator Exchange',
     billing_email text,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT now(),
+    trial_start_at timestamptz,
+    trial_ends_at timestamptz
   )`,
   `CREATE TABLE IF NOT EXISTS meshwork_memberships (
     user_id text NOT NULL REFERENCES meshwork_users(id) ON DELETE CASCADE,

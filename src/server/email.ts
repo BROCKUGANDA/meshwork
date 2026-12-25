@@ -9,6 +9,7 @@
 
 import crypto from 'crypto';
 import type { AgentProfile, EmailOutboxItem, MarketplaceState } from '../domain/types';
+import { BILLING_PLANS, emailQuota, planByName, trialActive } from '../domain/billing';
 
 const BRAND = {
   canvas: '#1D191A',
@@ -1213,6 +1214,29 @@ async function sendWithResend(params: {
  * Render, persist to the outbox and attempt delivery through Resend.
  * Never throws: failures are captured on the outbox record for retry.
  */
+
+/** Email categories that must keep the queue working even past the cycle quota. */
+const LIFECYCLE_CRITICAL_EMAIL_CATEGORIES: ReadonlyArray<string> = ['security', 'payment', 'approval', 'system'];
+
+function currentPlanFor(state: MarketplaceState) {
+  if (trialActive(state)) return BILLING_PLANS.find((p) => p.id === 'enterprise_growth');
+  return planByName(state.organization.plan) || BILLING_PLANS.find((p) => p.id === 'operator_exchange');
+}
+
+/** True when this email may be dispatched: over-quota non-critical sends are blocked. */
+export function emailQuotaAvailable(state: MarketplaceState, category: EmailOutboxItem['category']): boolean {
+  if (LIFECYCLE_CRITICAL_EMAIL_CATEGORIES.includes(category)) return true;
+  const plan = currentPlanFor(state);
+  if (!plan) return true;
+  const quota = emailQuota(plan, state.billing.emailsGranted);
+  return state.billing.emailsSentThisCycle < quota;
+}
+
+/** Meter one dispatched outbox send (sandbox-simulated sends count as dispatched). */
+export function meterEmailSent(state: MarketplaceState): void {
+  state.billing.emailsSentThisCycle += 1;
+}
+
 export async function dispatchEmail(state: MarketplaceState, input: DispatchEmailInput): Promise<EmailOutboxItem> {
   const cleanRecipients = Array.from(
     new Set(input.to.map((e) => e.trim()).filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)))
@@ -1265,6 +1289,10 @@ export async function dispatchEmail(state: MarketplaceState, input: DispatchEmai
   } else if (preferenceDisabled) {
     base.status = 'skipped';
     base.error = 'This email category is disabled in organization notification preferences.';
+  } else if (!emailQuotaAvailable(state, rendered.category)) {
+    base.status = 'skipped';
+    base.error =
+      'Email quota exceeded for this cycle. Free up the queue or upgrade your plan to send more platform emails.';
   } else {
     const result = await sendWithResend({
       from,
@@ -1282,6 +1310,7 @@ export async function dispatchEmail(state: MarketplaceState, input: DispatchEmai
     if (result.status === 'sent' || result.status === 'simulated') {
       base.sentAt = new Date().toISOString();
       base.deliveryStatus = result.status === 'sent' ? 'accepted' : 'sandboxed';
+      meterEmailSent(state);
     }
   }
 
@@ -1302,6 +1331,11 @@ export async function retryOutboxEmail(state: MarketplaceState, id: string): Pro
   if (item.to.length === 0) return item;
 
   const now = new Date().toISOString();
+  if (!emailQuotaAvailable(state, item.category)) {
+    item.status = 'skipped';
+    item.error = 'Email quota exceeded for this cycle. Free up the queue or upgrade your plan to send more platform emails.';
+    return item;
+  }
   const { delivery: deliveryRecipients, redirected } = resolveDeliveryRecipients(item.to);
   const result = await sendWithResend({
     from: item.from || getFromAddress(),
@@ -1323,6 +1357,7 @@ export async function retryOutboxEmail(state: MarketplaceState, id: string): Pro
   if (result.status === 'sent' || result.status === 'simulated') {
     item.sentAt = now;
     item.deliveryStatus = result.status === 'sent' ? 'accepted' : 'sandboxed';
+    meterEmailSent(state);
   }
   return item;
 }

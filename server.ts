@@ -18,6 +18,7 @@ import {
   summarizeEconomicValue,
   validateDelegation,
 } from './src/domain/engine';
+import { orgPlanHasFeature, upgradeRequiredMessage } from './src/domain/billing';
 import type {
   AgentProfile,
   Contract,
@@ -37,12 +38,12 @@ import {
   saveState,
 } from './src/server/store';
 import { registerExtendedRoutes } from './src/server/extendedRoutes';
-import { registerBillingRoutes } from './src/server/billingRoutes';
+import { assertWorkspaceSlot, QuotaExceededError, registerBillingRoutes, sendQuotaError } from './src/server/billingRoutes';
 import { dispatchEmail, getAppUrl, getEmailProviderStatus, recipientsFor } from './src/server/email';
 import { hashApiKey } from './src/server/apiAuth';
 import { evaluateSpendAlerts } from './src/server/alerts';
 import { getPaystackPublicStatus } from './src/server/payments';
-import { authMiddleware, initAuth, isDemoLoginEnabled } from './src/server/auth';
+import { authMiddleware, initAuth, isDemoLoginEnabled, trialAccessGate } from './src/server/auth';
 import { buildPublicMetrics, registerAuthRoutes } from './src/server/authRoutes';
 import {
   closeCache,
@@ -193,6 +194,9 @@ app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
 // Unified authentication (session cookie or developer API key), RBAC and
 // tenant context. Must run after body parsing and rate limiting.
 app.use('/api/v1', authMiddleware);
+// Pricing-page trial access gate: expired trials without an active paid
+// subscription lose live collaboration (public surfaces exempt).
+app.use('/api/v1', trialAccessGate);
 
 async function isSafeHttpsUrl(raw: string): Promise<boolean> {
   try {
@@ -741,6 +745,9 @@ app.post('/api/v1/tasks', async (req, res) => {
 
 app.get('/api/v1/tasks/:id/matches', (req, res) => {
   const state = loadState();
+  if (!orgPlanHasFeature(state, 'priorityMatching')) {
+    return sendError(res, 403, upgradeRequiredMessage('priorityMatching'), 'UPGRADE_REQUIRED');
+  }
   const task = state.tasks.find((t) => t.id === req.params.id);
   if (!task) return sendError(res, 404, 'Task not found', 'NOT_FOUND');
   res.json(matchAgentsToTask(state.agents, task));
@@ -966,6 +973,13 @@ app.patch('/api/v1/proposals/:id', async (req, res) => {
   const payerEligibility = evaluatePaymentEligibility(agent.operatorCountry, state.paymentProviders);
   if (payerEligibility.recommendedAdapters.length === 0) {
     return sendError(res, 409, `No payout adapter is available for operator jurisdiction ${agent.operatorCountry}.`, 'NO_PAYOUT_ADAPTER');
+  }
+
+  try {
+    assertWorkspaceSlot(state);
+  } catch (err) {
+    if (err instanceof QuotaExceededError) return sendQuotaError(res, err);
+    throw err;
   }
 
   // Accept -> Create Contract + Authorization Double-Entry Ledger + Collaboration Workspace

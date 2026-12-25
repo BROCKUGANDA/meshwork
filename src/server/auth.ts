@@ -6,7 +6,7 @@
  * - Organization memberships + roles (Owner, Procurement Admin, Human Supervisor,
  *   Security Officer, Viewer) and tenant context via AsyncLocalStorage
  * - Demo login (POST /api/v1/auth/demo) is available only when
- *   ALLOW_DEMO_LOGIN !== 'false'
+ *   ALLOW_DEMO_LOGIN === 'true' (disabled by default)
  * - OIDC SSO endpoints live in sso.ts
  */
 
@@ -23,9 +23,18 @@ import {
   runWithContext,
   saveState,
 } from './store';
+import {
+  effectivePlanEntitlements,
+  getBillingPlan,
+  planIdFromOrgPlan,
+  trialActive,
+  trialExpired,
+} from '../domain/billing';
 
 export const SESSION_COOKIE = 'mw_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Pricing-page trial length: 2 days of full plan entitlements on signup. */
+const TRIAL_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const AUTH_FILE = path.join(DATA_DIR, 'auth.json');
 
@@ -60,6 +69,9 @@ export interface AuthTenant {
   plan: string;
   billingEmail: string;
   createdAt: string;
+  /** Trial signup window (pricing-page 2-day trial). Undefined = no trial. */
+  trialStartAt?: string;
+  trialEndsAt?: string;
 }
 
 export interface AuthMembership {
@@ -249,8 +261,16 @@ async function createUserRecord(params: {
 
 async function getTenantRecord(id: string): Promise<AuthTenant | null> {
   if (isPgEnabled()) {
-    const res = await query<{ id: string; name: string; plan: string; billing_email: string | null; created_at: Date }>(
-      `SELECT id, name, plan, billing_email, created_at FROM meshwork_tenants WHERE id = $1`,
+    const res = await query<{
+      id: string;
+      name: string;
+      plan: string;
+      billing_email: string | null;
+      created_at: Date;
+      trial_start_at: Date | null;
+      trial_ends_at: Date | null;
+    }>(
+      `SELECT id, name, plan, billing_email, created_at, trial_start_at, trial_ends_at FROM meshwork_tenants WHERE id = $1`,
       [id]
     );
     const row = res.rows[0];
@@ -261,19 +281,28 @@ async function getTenantRecord(id: string): Promise<AuthTenant | null> {
           plan: row.plan,
           billingEmail: row.billing_email || '',
           createdAt: new Date(row.created_at).toISOString(),
+          trialStartAt: row.trial_start_at ? new Date(row.trial_start_at).toISOString() : undefined,
+          trialEndsAt: row.trial_ends_at ? new Date(row.trial_ends_at).toISOString() : undefined,
         }
       : null;
   }
   return loadLocalAuth().tenants.find((t) => t.id === id) || null;
 }
 
-async function createTenantRecord(params: { id: string; name: string; plan: string; billingEmail: string }): Promise<AuthTenant> {
+async function createTenantRecord(params: {
+  id: string;
+  name: string;
+  plan: string;
+  billingEmail: string;
+  trialStartAt?: string;
+  trialEndsAt?: string;
+}): Promise<AuthTenant> {
   const createdAt = new Date().toISOString();
   if (isPgEnabled()) {
     await query(
-      `INSERT INTO meshwork_tenants (id, name, plan, billing_email, created_at) VALUES ($1,$2,$3,$4,$5)
+      `INSERT INTO meshwork_tenants (id, name, plan, billing_email, created_at, trial_start_at, trial_ends_at) VALUES ($1,$2,$3,$4,$5,$6,$7)
        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
-      [params.id, params.name, params.plan, params.billingEmail, createdAt]
+      [params.id, params.name, params.plan, params.billingEmail, createdAt, params.trialStartAt || null, params.trialEndsAt || null]
     );
     return { ...params, createdAt };
   }
@@ -371,6 +400,8 @@ async function findSessionContext(tokenHash: string): Promise<AuthContext | null
       plan: string;
       billing_email: string | null;
       tenant_created_at: Date;
+      trial_start_at: Date | null;
+      trial_ends_at: Date | null;
       role: string;
       department: string;
       approval_limit_usd: string;
@@ -378,6 +409,7 @@ async function findSessionContext(tokenHash: string): Promise<AuthContext | null
       `SELECT s.user_id, s.tenant_id, s.expires_at,
               u.email, u.name, u.created_at AS user_created_at,
               t.name AS tenant_name, t.plan, t.billing_email, t.created_at AS tenant_created_at,
+              t.trial_start_at, t.trial_ends_at,
               m.role, m.department, m.approval_limit_usd
        FROM meshwork_sessions s
        JOIN meshwork_users u ON u.id = s.user_id
@@ -398,6 +430,8 @@ async function findSessionContext(tokenHash: string): Promise<AuthContext | null
         plan: row.plan,
         billingEmail: row.billing_email || '',
         createdAt: new Date(row.tenant_created_at).toISOString(),
+        trialStartAt: row.trial_start_at ? new Date(row.trial_start_at).toISOString() : undefined,
+        trialEndsAt: row.trial_ends_at ? new Date(row.trial_ends_at).toISOString() : undefined,
       },
       role: row.role as Role,
       membership: {
@@ -464,7 +498,9 @@ async function deleteSessionByHash(tokenHash: string): Promise<void> {
 // ---------- public auth operations ----------
 
 export function isDemoLoginEnabled(): boolean {
-  return (process.env.ALLOW_DEMO_LOGIN || '').toLowerCase() !== 'false';
+  // Demo login is opt-in: off unless the deployment explicitly enables it with
+  // ALLOW_DEMO_LOGIN=true exactly (CI sets it so smokes keep working).
+  return (process.env.ALLOW_DEMO_LOGIN || '').toLowerCase() === 'true';
 }
 
 export function demoCredentials(): { email: string; password: string } {
@@ -516,6 +552,8 @@ export async function initAuth(): Promise<void> {
     await query(`DELETE FROM meshwork_sessions WHERE expires_at <= now()`);
     await query(`DELETE FROM meshwork_oidc_states WHERE created_at < now() - interval '15 minutes'`);
     await query(`ALTER TABLE meshwork_oidc_states ADD COLUMN IF NOT EXISTS binding text`).catch(() => undefined);
+    await query(`ALTER TABLE meshwork_tenants ADD COLUMN IF NOT EXISTS trial_start_at timestamptz`).catch(() => undefined);
+    await query(`ALTER TABLE meshwork_tenants ADD COLUMN IF NOT EXISTS trial_ends_at timestamptz`).catch(() => undefined);
     await query(`CREATE TABLE IF NOT EXISTS meshwork_sso_identities (
       issuer text NOT NULL,
       subject text NOT NULL,
@@ -688,9 +726,27 @@ export async function registerAccount(params: {
 
   const user = await createUserRecord({ email, name, passwordHash: hashPassword(params.password) });
   const tenantId = newId('org');
-  const tenant = await createTenantRecord({ id: tenantId, name: orgName, plan: 'Operator Exchange', billingEmail: email });
+  // Pricing-page signup: free Operator Exchange plan plus a 2-day trial that
+  // grants full (Enterprise Growth) entitlements until trialEndsAt.
+  const trialStartAt = new Date().toISOString();
+  const trialEndsAt = new Date(Date.now() + TRIAL_DAYS_MS).toISOString();
+  const tenant = await createTenantRecord({
+    id: tenantId,
+    name: orgName,
+    plan: 'operator_exchange',
+    billingEmail: email,
+    trialStartAt,
+    trialEndsAt,
+  });
   await createMembership({ userId: user.id, tenantId, role: 'Owner', department: 'Operations', approvalLimitUsd: 25000 });
-  createTenantState(tenantId, { orgName, plan: 'Operator Exchange', billingEmail: email, owner: { name, email } });
+  createTenantState(tenantId, {
+    orgName,
+    plan: 'Operator Exchange',
+    billingEmail: email,
+    owner: { name, email },
+    trialStartAt,
+    trialEndsAt,
+  });
 
   const session = await createSession(user.id, tenantId, params.userAgent);
   const context: AuthContext = {
@@ -1210,6 +1266,78 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
   }
 }
 
+// ---------- trial access gate ----------
+
+const TRIAL_EXPIRED_MESSAGE = 'Your 2-day trial has ended - upgrade to keep access';
+
+function trialGateDeny(res: Response, traceId: unknown): void {
+  res.status(403).json({
+    error: TRIAL_EXPIRED_MESSAGE,
+    code: 'UPGRADE_REQUIRED',
+    reason: 'TRIAL_EXPIRED',
+    trialExpired: true,
+    traceId,
+  });
+}
+
+function tenantHasActivePaidSubscription(state: { subscriptions?: Array<{ status?: string; planId?: string }> }): boolean {
+  const subs = state.subscriptions || [];
+  return subs.some((s) => {
+    if (s.status !== 'active') return false;
+    const plan = getBillingPlan(planIdFromOrgPlan(s.planId || ''));
+    return Boolean(plan && plan.monthlyPriceUsd > 0);
+  });
+}
+
+/**
+ * Pricing-page trial access gate. After the 2-day trial expires a tenant
+ * without an active paid subscription loses access to live collaboration:
+ *   - free (Operator Exchange) tenants fall back to free-tier limits and only
+ *     collaboration routes are gated per plan entitlements;
+ *   - paid-plan tenants without an active subscription are gated on app routes
+ *     while read-only state/health stay reachable.
+ * Public surfaces (/auth/*, /billing/plans, /health, webhooks) are exempt, and
+ * tenants that never trialled (demo/seeded) are untouched.
+ */
+export function trialAccessGate(req: Request, res: Response, next: NextFunction): void {
+  const traceId = res.getHeader('X-Request-Id');
+  try {
+    const path = requestPath(req);
+    if (!path.startsWith('/api/v1')) return next();
+    if (isPublicApiRoute(req.method, path)) return next();
+    if (path.startsWith('/api/v1/auth/')) return next();
+    if (path.startsWith('/api/v1/webhooks')) return next();
+    if (req.method === 'GET' && (path === '/api/v1/state' || path === '/api/v1/health')) return next();
+    const tenantId = req.auth?.tenantId;
+    if (!tenantId) return next();
+    let state;
+    try {
+      state = loadState(tenantId);
+    } catch {
+      return next();
+    }
+    const org = state?.organization;
+    if (!org || !org.trialStartAt) return next();
+    if (trialActive({ organization: org })) return next();
+    if (!trialExpired({ organization: org })) return next();
+    if (tenantHasActivePaidSubscription(state)) return next();
+    const entitlements = effectivePlanEntitlements({ organization: org });
+    const hasCollaboration =
+      entitlements.features.some((f) => f.toLowerCase().includes('collaborative workspace'));
+    const isCollaborationRoute = path.startsWith('/api/v1/workspaces');
+    if (entitlements.monthlyPriceUsd === 0) {
+      // Free plan fallback: keep free-tier access, gate live collaboration per entitlements.
+      if (isCollaborationRoute && !hasCollaboration) return trialGateDeny(res, traceId);
+      return next();
+    }
+    // Paid plan without an active subscription after trial expiry.
+    if (isCollaborationRoute && !hasCollaboration) return trialGateDeny(res, traceId);
+    return trialGateDeny(res, traceId);
+  } catch {
+    return next();
+  }
+}
+
 function extractApiKeyHeader(req: Request): string | null {
   const auth = req.header('authorization') || '';
   if (/^Bearer\s+mw_(live|test)_/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
@@ -1317,7 +1445,7 @@ export async function authenticateApiKey(rawKey: string, method: string, path: s
       return { ok: true as const, tenantId: found.tenantId, keyId: found.key.id, keyName: found.key.name, scopes: found.key.scopes };
     } catch (err) {
       if (err instanceof QuotaExceededError) {
-        return { ok: false as const, status: 429, error: err.message, code: err.code || 'API_QUOTA_EXCEEDED' };
+        return { ok: false as const, status: 402, error: err.message, code: err.code || 'PAYMENT_REQUIRED' };
       }
       throw err;
     }

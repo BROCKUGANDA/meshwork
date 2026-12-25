@@ -21,6 +21,7 @@ import {
   saveOidcState,
   setSessionCookie,
 } from './auth';
+import { orgPlanHasFeature, upgradeRequiredMessage } from '../domain/billing';
 
 interface OidcDiscovery {
   issuer: string;
@@ -114,6 +115,23 @@ export function registerSsoRoutes(app: Express, helpers: { sendError: (res: Resp
       const redirectTo = safeRedirectTarget(typeof req.query.redirect === 'string' ? req.query.redirect : undefined);
       const startToken = extractSessionToken(req);
       const startCtx = startToken ? await getSessionByToken(startToken) : null;
+      // SSO / RBAC governance is a plan entitlement: a signed-in member whose org
+      // plan lacks ssoRbac is refused before any provider redirect.
+      if (
+        startCtx?.tenant?.plan &&
+        !orgPlanHasFeature(
+          {
+            organization: {
+              plan: startCtx.tenant.plan,
+              trialStartAt: startCtx.tenant.trialStartAt,
+              trialEndsAt: startCtx.tenant.trialEndsAt,
+            },
+          },
+          'ssoRbac'
+        )
+      ) {
+        return helpers.sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
+      }
       const binding = startCtx ? startCtx.sessionHash : null;
       await saveOidcState({ state, nonce, codeVerifier, redirectTo, binding });
       const authorize = new URL(discovery.authorization_endpoint);
@@ -150,6 +168,22 @@ export function registerSsoRoutes(app: Express, helpers: { sendError: (res: Resp
       const currentBinding = current.ctx ? current.ctx.sessionHash : null;
       if (saved.binding !== currentBinding) {
         throw new Error('SSO state is not bound to this browser session. Please try signing in again.');
+      }
+      const currentTenantPlan = current.ctx?.tenant?.plan;
+      if (
+        currentTenantPlan &&
+        !orgPlanHasFeature(
+          {
+            organization: {
+              plan: currentTenantPlan,
+              trialStartAt: current.ctx?.tenant?.trialStartAt,
+              trialEndsAt: current.ctx?.tenant?.trialEndsAt,
+            },
+          },
+          'ssoRbac'
+        )
+      ) {
+        return helpers.sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
       }
       const discovery = await getDiscovery(cfg.issuer);
       const form = new URLSearchParams({

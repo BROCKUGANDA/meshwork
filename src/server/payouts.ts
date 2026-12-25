@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
 import { z } from 'zod';
 import { postIdempotentLedgerEntries } from '../domain/engine';
+import { tenantMoneyFeaturesAllowed } from '../domain/billing';
 import type { MarketplaceState, OperatorPayoutAccount, PayoutRecord } from '../domain/types';
 import {
   PaystackApiError,
@@ -24,7 +25,7 @@ import {
   usdToPaystackAmount,
   PAYSTACK_TRANSFER_CURRENCIES,
 } from './payments';
-import { dispatchEmail, recipientsFor } from './email';
+import { dispatchEmail, getAppUrl, recipientsFor } from './email';
 import { flushPersistence, loadState, saveState } from './store';
 
 interface PayoutHelpers {
@@ -174,6 +175,14 @@ export function registerPayoutRoutes(app: Express, helpers: PayoutHelpers): void
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Provide contractId and payoutAccountId.', 'VALIDATION_ERROR');
     const state = loadState();
+    if (!tenantMoneyFeaturesAllowed(state)) {
+      return sendError(
+        res,
+        402,
+        `PAYMENT_REQUIRED: operator withdraw needs an active subscription. Purchase or renew a plan at ${getAppUrl()}/app/billing to continue.`,
+        'SUBSCRIPTION_REQUIRED'
+      );
+    }
     const contract = state.contracts.find((c) => c.id === parsed.data.contractId);
     const account = state.operatorPayoutAccounts.find((a) => a.id === parsed.data.payoutAccountId);
     if (!contract) return sendError(res, 404, 'Contract not found.', 'NOT_FOUND');

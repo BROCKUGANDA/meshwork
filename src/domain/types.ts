@@ -411,7 +411,8 @@ export interface LedgerEntry {
     | 'payout'
     | 'subscription'
     | 'addon'
-    | 'api_credits';
+    | 'api_credits'
+    | 'overage';
   debitAccount: string;
   creditAccount: string;
   amountUsd: number;
@@ -768,6 +769,15 @@ export interface BillingPlan {
   includedSeats: number;
   includedVerificationRuns: number;
   includedApiCalls: number;
+  includedStorageMb: number;
+  includedEmailsPerMonth: number;
+  includedExportsPerMonth: number;
+  auditRetentionDays: number;
+  includedWorkspacesActive: number;
+  advancedAnalytics: boolean;
+  priorityMatching: boolean;
+  ssoRbac: boolean;
+  slaSupportHours: number;
   features: string[];
   paystackPlanEnv?: string;
   ctaLabel: string;
@@ -780,18 +790,28 @@ export type BillingAddonId =
   | 'verification_multi'
   | 'compliance_pack'
   | 'api_credits_100k'
-  | 'api_credits_500k';
+  | 'api_credits_500k'
+  | 'storage_50gb'
+  | 'seats_10'
+  | 'email_5k'
+  | 'export_50'
+  | 'workspace_5';
 
 export interface BillingAddon {
   id: BillingAddonId;
   name: string;
-  category: 'verification' | 'api' | 'compliance';
+  category: 'verification' | 'api' | 'compliance' | 'storage' | 'seats' | 'email' | 'exports' | 'workspace';
   description: string;
   priceUsd: number;
   unitLabel: string;
   grants: {
     verificationRuns?: number;
     apiCalls?: number;
+    storageMb?: number;
+    seats?: number;
+    emails?: number;
+    exports?: number;
+    workspacesActive?: number;
   };
 }
 
@@ -827,7 +847,7 @@ export interface Subscription {
 }
 
 export type PaymentTransactionStatus = 'pending' | 'success' | 'failed' | 'abandoned' | 'reversed';
-export type PaymentPurpose = 'subscription' | 'addon';
+export type PaymentPurpose = 'subscription' | 'addon' | 'overage';
 
 export interface PaymentTransaction {
   id: string;
@@ -861,7 +881,7 @@ export interface BillingInvoice {
   id: string;
   invoiceNumber: string;
   organizationId: string;
-  kind: 'subscription' | 'addon';
+  kind: 'subscription' | 'addon' | 'overage';
   planId?: BillingPlanId;
   addonId?: BillingAddonId;
   transactionId?: string;
@@ -926,6 +946,20 @@ export interface BillingAccountState {
   apiCallsUsed: number;
   apiCreditsRemaining: number;
   apiCallsBilledOverage: number;
+  storageBytesUsed: number;
+  storageGrantedMb: number;
+  emailsSentThisCycle: number;
+  emailsGranted: number;
+  exportsRunThisCycle: number;
+  exportsGranted: number;
+  workspacesGranted: number;
+  seatsGranted: number;
+  verificationRunsGranted: number;
+  activeWorkspaces: number;
+  /** Billable usage overage arrears, USD per meter id (task-5 overage invoicing). */
+  overageUsd: Record<string, number>;
+  /** Refused/billable overage units per meter id, for draft invoice line items. */
+  overageUnits: Record<string, number>;
   paystackPlanCodes: Record<
     string,
     { code: string; currency: string; mode: 'live' | 'test'; createdAt: string }
@@ -938,6 +972,9 @@ export interface MarketplaceState {
     name: string;
     plan: 'Operator Exchange' | 'Enterprise Growth' | 'Verification & API' | 'Scale' | 'Pilot';
     billingEmail?: string;
+    /** Pricing-page 2-day trial window; undefined when the org never trialled. */
+    trialStartAt?: string;
+    trialEndsAt?: string;
     monthlyBudgetUsd: number;
     spentThisMonthUsd: number;
     approvedProtocols: AgentProtocol[];

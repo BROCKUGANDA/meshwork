@@ -25,7 +25,7 @@ import { assertSafeOutboundUrl } from './net';
 import { enqueueJob, registerJobHandler, type JobRecord } from './jobs';
 import { getAppUrl, dispatchEmail, recipientsFor } from './email';
 import { enqueueWebhookEvent } from './webhooks';
-import { consumeVerificationRun, QuotaExceededError } from './billingRoutes';
+import { consumeVerificationRun, purchaseBillingUrl, QuotaExceededError, verificationRunsAvailable } from './billingRoutes';
 import { signHmac, verifyHmacSignature } from './protocols';
 import {
   getCurrentTenantId,
@@ -112,6 +112,15 @@ export async function dispatchEvaluationJob(job: JobRecord): Promise<void> {
       return;
     }
 
+    if (verificationRunsAvailable(state) < 1) {
+      assignment.status = 'failed';
+      assignment.error =
+        'PAYMENT_REQUIRED: no prepaid verification runs left. Purchase a verification add-on or credit pack in Billing & Plans to continue.';
+      vjob.updatedAt = new Date().toISOString();
+      saveState(state, job.tenantId);
+      return;
+    }
+
     const agent = state.agents.find((a) => a.id === vjob.agentId);
     if (!agent) {
       assignment.status = 'failed';
@@ -183,6 +192,22 @@ export async function dispatchEvaluationJob(job: JobRecord): Promise<void> {
         redirect: 'manual',
       });
       if (!response.ok) throw new Error(`Evaluator endpoint responded HTTP ${response.status}.`);
+      // Meter one verification run per successfully dispatched evaluator assignment;
+      // retries of failed assignments meter again only when the dispatch succeeds.
+      if (assignment.status === 'pending') {
+        try {
+          consumeVerificationRun(state);
+        } catch (err) {
+          if (err instanceof QuotaExceededError) {
+            assignment.status = 'failed';
+            assignment.error = err.message;
+            vjob.updatedAt = new Date().toISOString();
+            saveState(state, job.tenantId);
+            return;
+          }
+          throw err;
+        }
+      }
       assignment.status = 'dispatched';
       assignment.dispatchedAt = new Date().toISOString();
       assignment.error = undefined;
@@ -493,14 +518,14 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
       );
     }
 
-    try {
-      consumeVerificationRun(state);
-    } catch (err) {
-      if (err instanceof QuotaExceededError) return sendError(res, 402, err.message, err.code);
-      throw err;
+    if (verificationRunsAvailable(state) < parsed.data.requiredEvaluators) {
+      return sendError(
+        res,
+        402,
+        `PAYMENT_REQUIRED: no prepaid verification runs left. Purchase a verification add-on or credit pack at ${purchaseBillingUrl()} to continue.`,
+        'PAYMENT_REQUIRED'
+      );
     }
-    // Persist the quota deduction before any fan-out can fail.
-    saveState(state);
 
     const now = new Date().toISOString();
     const job: VerificationJob = {

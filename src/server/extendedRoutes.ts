@@ -15,9 +15,10 @@ import {
   verifyLedgerBalance,
 } from '../domain/engine';
 import type { AgentProtocol, CapabilityClaimStatus, ExecutionEvent, TaskStatus } from '../domain/types';
+import { orgPlanHasFeature, tenantMoneyFeaturesAllowed, upgradeRequiredMessage } from '../domain/billing';
 import { loadState, mirrorAgentGlobally, resetStateToSeed, saveState } from './store';
 import { dispatchEmail, recipientsFor } from './email';
-import { consumeVerificationRun, QuotaExceededError } from './billingRoutes';
+import { assertSeatAvailable, consumeExportRun, consumeVerificationRun, QuotaExceededError, sendQuotaError } from './billingRoutes';
 import { hashApiKey } from './apiAuth';
 import { evaluateSpendAlerts } from './alerts';
 import { probeAgentTransport } from './protocols';
@@ -434,6 +435,9 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
 
   app.post('/api/v1/tasks/:id/team-recommend', (req, res) => {
     const state = loadState();
+    if (!orgPlanHasFeature(state, 'priorityMatching')) {
+      return sendError(res, 403, upgradeRequiredMessage('priorityMatching'), 'UPGRADE_REQUIRED');
+    }
     const task = state.tasks.find((t) => t.id === req.params.id);
     if (!task) return sendError(res, 404, 'Task not found.', 'NOT_FOUND');
     const rawMaxMembers = req.body?.maxMembers === undefined ? 3 : Number(req.body?.maxMembers);
@@ -1243,6 +1247,9 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Invalid spend alert rule.', 'VALIDATION_ERROR');
     const state = loadState();
+    if (!orgPlanHasFeature(state, 'advancedAnalytics')) {
+      return sendError(res, 403, upgradeRequiredMessage('advancedAnalytics'), 'UPGRADE_REQUIRED');
+    }
     const alert = {
       id: `sa-${crypto.randomBytes(3).toString('hex')}`,
       ...parsed.data,
@@ -1279,6 +1286,14 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Invalid payout parameters.', 'VALIDATION_ERROR');
     const state = loadState();
+    if (!tenantMoneyFeaturesAllowed(state)) {
+      return sendError(
+        res,
+        402,
+        `PAYMENT_REQUIRED: operator disbursement needs an active subscription. Purchase or renew a plan at ${getAppUrl()}/app/billing to continue.`,
+        'SUBSCRIPTION_REQUIRED'
+      );
+    }
     const contract = state.contracts.find((c) => c.id === parsed.data.contractId);
     const provider = state.paymentProviders.find((p) => p.id === parsed.data.providerId);
     if (!contract || !provider) return sendError(res, 404, 'Contract or provider adapter not found.', 'NOT_FOUND');
@@ -1351,6 +1366,13 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const state = loadState();
 
     const respondData = <T,>(rows: T[], filename: string, columns: Array<{ header: string; value: (row: T) => unknown }>) => {
+      try {
+        consumeExportRun(state);
+      } catch (err) {
+        if (err instanceof QuotaExceededError) return sendQuotaError(res, err);
+        throw err;
+      }
+      saveState(state);
       if (format === 'json') {
         res.setHeader('Content-Type', 'application/json');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}.json"`);
@@ -1439,6 +1461,15 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Provide valid member name, email, and role.', 'VALIDATION_ERROR');
     const state = loadState();
+    if (!orgPlanHasFeature(state, 'ssoRbac')) {
+      return sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
+    }
+    try {
+      assertSeatAvailable(state);
+    } catch (err) {
+      if (err instanceof QuotaExceededError) return sendQuotaError(res, err, 'SEAT_LIMIT');
+      throw err;
+    }
     const member = {
       id: `mem-${crypto.randomBytes(3).toString('hex')}`,
       ...parsed.data,
@@ -1479,6 +1510,9 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Invalid member update.', 'VALIDATION_ERROR');
     const state = loadState();
+    if (!orgPlanHasFeature(state, 'ssoRbac')) {
+      return sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
+    }
     const mem = state.organization.members.find((m) => m.id === req.params.id);
     if (!mem) return sendError(res, 404, 'Member not found.', 'NOT_FOUND');
     if (parsed.data.role) mem.role = parsed.data.role;

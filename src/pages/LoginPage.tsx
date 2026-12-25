@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   Building2,
-  CheckCircle2,
   KeyRound,
   Loader2,
   Lock,
@@ -27,15 +26,17 @@ interface LoginPageProps {
   redirectTo: string;
   onAuthenticated: (payload: AuthPayload, redirectTo: string) => Promise<void> | void;
   onBackToHome: () => void;
+  onToast?: (message: string) => void;
+  initialMode?: 'signin' | 'register';
 }
 
-export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticated, onBackToHome }) => {
-  const [mode, setMode] = useState<'signin' | 'register'>('signin');
+export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticated, onBackToHome, onToast, initialMode }) => {
+  const [mode, setMode] = useState<'signin' | 'register'>(initialMode || 'signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [organizationName, setOrganizationName] = useState('');
-  const [busy, setBusy] = useState<'login' | 'register' | 'demo' | null>(null);
+  const [busy, setBusy] = useState<'login' | 'register' | null>(null);
   const [error, setError] = useState('');
   const [config, setConfig] = useState({
     demoLoginEnabled: false,
@@ -52,7 +53,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
   }, []);
 
   const targetAfterLogin = () => {
-    if (redirectTo && redirectTo !== '/' && !redirectTo.startsWith('/login')) return redirectTo;
+    if (redirectTo && redirectTo !== '/' && !redirectTo.startsWith('/login') && !redirectTo.startsWith('/register')) return redirectTo;
     return '/app/overview';
   };
 
@@ -94,21 +95,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
         }),
       });
       await onAuthenticated(payload, targetAfterLogin());
+      onToast?.('Your account is ready — your 2-day trial has started. Upgrade before it ends to keep access.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create your account.');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const continueDemo = async () => {
-    setError('');
-    setBusy('demo');
-    try {
-      const payload = await apiRequest<AuthPayload>('/api/v1/auth/demo', { method: 'POST', body: '{}' });
-      await onAuthenticated(payload, targetAfterLogin());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Demo workspace is unavailable.');
     } finally {
       setBusy(null);
     }
@@ -192,8 +181,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
               </h2>
               <p className="text-xs text-[var(--mw-color-text-secondary)] mt-1 leading-relaxed">
                 {mode === 'signin'
-                  ? 'Sign in with your organization account or continue with the demo workspace.'
-                  : 'Set up a new, isolated organization workspace. You can invite your team afterwards.'}
+                  ? 'Sign in with your organization account.'
+                  : 'Set up a new, isolated organization workspace on a 2-day trial. You can invite your team afterwards.'}
               </p>
 
               {(error || ssoError) && (
@@ -336,18 +325,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                     Continue with {config.ssoProviderName}
                   </a>
                 )}
-                {config.demoLoginEnabled && (
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={continueDemo}
-                    className="mw-press w-full h-[40px] rounded-[9px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-inset)] text-sm font-medium inline-flex items-center justify-center gap-2 hover:border-[var(--mw-color-border-strong)] transition-colors disabled:opacity-50"
-                  >
-                    {busy === 'demo' ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4 text-[var(--mw-color-success)]" />}
-                    {busy === 'demo' ? 'Opening demo workspace…' : 'Continue to demo workspace'}
-                  </button>
-                )}
-                {!config.ssoEnabled && !config.demoLoginEnabled && (
+                {!config.ssoEnabled && (
                   <p className="text-[11px] text-center text-[var(--mw-color-text-muted)]">
                     Single sign-on is not configured for this deployment. Use your organization email and password.
                   </p>

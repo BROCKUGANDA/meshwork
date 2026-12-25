@@ -20,6 +20,7 @@ import { dispatchEmail, recipientsFor } from './email';
 import { enqueueWebhookEvent } from './webhooks';
 import { indexArtifact } from './semanticSearch';
 import { loadState, saveState } from './store';
+import { consumeStorageUpload, QuotaExceededError, sendQuotaError } from './billingRoutes';
 
 interface StorageConfig {
   endpoint: string;
@@ -184,6 +185,13 @@ export function registerStorageRoutes(
         const file = req.file;
         if (!file || !file.buffer || file.size === 0) return sendError(res, 400, 'Attach a non-empty file in the "file" form field.', 'FILE_REQUIRED');
         if (!connected) return sendError(res, 503, 'Object storage is not connected. Configure MinIO/S3 before uploading binary deliverables.', 'STORAGE_UNAVAILABLE');
+
+        try {
+          consumeStorageUpload(state, file.size);
+        } catch (err) {
+          if (err instanceof QuotaExceededError) return sendQuotaError(res, err);
+          throw err;
+        }
 
         const title = String((req.body?.title || file.originalname || 'Deliverable')).trim().slice(0, 120);
         const supplied = typeof req.body?.criterion === 'string' ? req.body.criterion.trim() : '';

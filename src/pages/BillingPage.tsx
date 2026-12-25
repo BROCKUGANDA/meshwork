@@ -4,12 +4,16 @@ import {
   ArrowRight,
   Check,
   CreditCard,
+  Database,
+  Download,
   ExternalLink,
+  Layers,
   Mail,
   Receipt,
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  Users,
   Zap,
 } from 'lucide-react';
 import type {
@@ -58,6 +62,14 @@ interface BillingSummary {
     apiCallsBilledOverage: number;
     seatsIncluded: number;
     seatsUsed: number;
+    storageBytesUsed: number;
+    storageQuotaBytes: number;
+    emailsSentThisCycle: number;
+    emailsIncluded: number;
+    exportsRunThisCycle: number;
+    exportsIncluded: number;
+    activeWorkspaces: number;
+    workspacesIncluded: number;
   };
   transactions: PaymentTransaction[];
   invoices: BillingInvoice[];
@@ -122,6 +134,41 @@ function subStatusTone(status: Subscription['status']): 'success' | 'warning' | 
   if (status === 'non_renewing') return 'warning';
   if (status === 'cancelled' || status === 'completed') return 'muted';
   return 'info';
+}
+
+interface EntitlementMeterCardProps {
+  label: string;
+  used: number;
+  quota: number;
+  unit: string;
+  footnote: string;
+  divide?: number;
+  upgradeCta?: () => void;
+}
+
+function EntitlementMeterCard({ label, used, quota, unit, footnote, divide, upgradeCta }: EntitlementMeterCardProps) {
+  const scale = divide || 1;
+  const usedScaled = used / scale;
+  const quotaScaled = quota / scale;
+  const pct = Math.min(100, Math.round((usedScaled / Math.max(1, quotaScaled)) * 100));
+  const near = pct >= 85 || usedScaled >= quotaScaled;
+  return (
+    <div className={`p-3 rounded-[10px] border ${near ? 'border-[var(--mw-color-warning)]/40' : 'border-[var(--mw-color-border-subtle)]'} bg-[var(--mw-color-background-inset)]`}>
+      <p className="text-[var(--mw-color-text-muted)]">{label}</p>
+      <p className="mt-1 font-mono-tech text-lg font-semibold tabular-nums">
+        {usedScaled.toLocaleString(undefined, { maximumFractionDigits: 2 })} / {quotaScaled.toLocaleString(undefined, { maximumFractionDigits: 2 })} {unit}
+      </p>
+      <div className="mt-1.5 h-1.5 rounded-full bg-[var(--mw-color-background-elevated)] overflow-hidden">
+        <div className={`h-full rounded-full ${near ? 'bg-[var(--mw-color-warning)]' : 'bg-[var(--mw-color-accent-primary)]'}`} style={{ width: `${pct}%` }} />
+      </div>
+      <p className="text-[11px] text-[var(--mw-color-text-muted)] mt-1">{footnote}</p>
+      {near && upgradeCta && (
+        <MwButton variant="secondary" size="sm" className="mt-2 w-full" onClick={upgradeCta}>
+          Upgrade plan
+        </MwButton>
+      )}
+    </div>
+  );
 }
 
 export const BillingPage: React.FC<BillingPageProps> = ({
@@ -284,6 +331,9 @@ export const BillingPage: React.FC<BillingPageProps> = ({
     100,
     Math.round((balances.apiCallsUsed / Math.max(1, balances.apiCallsIncluded)) * 100)
   );
+  const scrollToPlans = () => {
+    document.getElementById('mw-plans-section')?.scrollIntoView({ behavior: 'smooth' });
+  };
 
   return (
     <div className="space-y-6 sm:space-y-8 mw-enter min-w-0">
@@ -434,6 +484,39 @@ export const BillingPage: React.FC<BillingPageProps> = ({
               </p>
               <p className="text-[11px] text-[var(--mw-color-text-muted)]">Named workspace members</p>
             </div>
+            <EntitlementMeterCard
+              label="Object storage"
+              used={balances.storageBytesUsed}
+              quota={balances.storageQuotaBytes}
+              unit="GB"
+              footnote="Uploaded deliverables this cycle"
+              divide={1024 * 1024 * 1024}
+              upgradeCta={scrollToPlans}
+            />
+            <EntitlementMeterCard
+              label="Platform emails"
+              used={balances.emailsSentThisCycle}
+              quota={balances.emailsIncluded}
+              unit="emails"
+              footnote="Outbox sends this cycle"
+              upgradeCta={scrollToPlans}
+            />
+            <EntitlementMeterCard
+              label="Audit exports"
+              used={balances.exportsRunThisCycle}
+              quota={balances.exportsIncluded}
+              unit="exports"
+              footnote="CSV / JSON exports this cycle"
+              upgradeCta={scrollToPlans}
+            />
+            <EntitlementMeterCard
+              label="Active workspaces"
+              used={balances.activeWorkspaces}
+              quota={balances.workspacesIncluded}
+              unit="workspaces"
+              footnote="Live collaborations"
+              upgradeCta={scrollToPlans}
+            />
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -510,7 +593,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
       </div>
 
       {/* Plans */}
-      <section className="space-y-4">
+      <section id="mw-plans-section" className="space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
           <div>
             <p className="text-xs font-medium text-[var(--mw-color-text-muted)]">Pricing plans</p>
@@ -619,7 +702,22 @@ export const BillingPage: React.FC<BillingPageProps> = ({
         <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {BILLING_ADDONS.map((addon) => {
             const isBusy = busyKey === `addon:${addon.id}`;
-            const Icon = addon.category === 'verification' ? Sparkles : addon.category === 'compliance' ? ShieldCheck : Zap;
+            const Icon =
+              addon.category === 'verification'
+                ? Sparkles
+                : addon.category === 'compliance'
+                ? ShieldCheck
+                : addon.category === 'storage'
+                ? Database
+                : addon.category === 'seats'
+                ? Users
+                : addon.category === 'email'
+                ? Mail
+                : addon.category === 'exports'
+                ? Download
+                : addon.category === 'workspace'
+                ? Layers
+                : Zap;
             return (
               <div
                 key={addon.id}

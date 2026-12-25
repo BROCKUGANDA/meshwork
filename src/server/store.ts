@@ -332,6 +332,8 @@ function buildTenantStateFromSeed(
     plan?: MarketplaceState['organization']['plan'];
     billingEmail?: string;
     owner?: { name: string; email: string; department?: string; approvalLimitUsd?: number };
+    trialStartAt?: string;
+    trialEndsAt?: string;
   }
 ): MarketplaceState {
   const base = createSeedState();
@@ -377,6 +379,8 @@ function buildTenantStateFromSeed(
       name: options.orgName,
       plan: options.plan || 'Operator Exchange',
       billingEmail: options.billingEmail || options.owner?.email || 'billing@example.com',
+      trialStartAt: options.trialStartAt,
+      trialEndsAt: options.trialEndsAt,
       monthlyBudgetUsd: 25000,
       spentThisMonthUsd: 0,
       approvedProtocols: ['A2A/1.0', 'MCP/2025-03', 'HTTPS-JSON'],
@@ -409,6 +413,18 @@ function buildTenantStateFromSeed(
       apiCallsUsed: 0,
       apiCreditsRemaining: 0,
       apiCallsBilledOverage: 0,
+      storageBytesUsed: 0,
+      storageGrantedMb: 0,
+      emailsSentThisCycle: 0,
+      emailsGranted: 0,
+      exportsRunThisCycle: 0,
+      exportsGranted: 0,
+      workspacesGranted: 0,
+      seatsGranted: 0,
+      verificationRunsGranted: 0,
+      activeWorkspaces: 0,
+      overageUsd: {},
+      overageUnits: {},
       paystackPlanCodes: {},
     },
   };
@@ -754,6 +770,8 @@ export function createTenantState(
     plan?: MarketplaceState['organization']['plan'];
     billingEmail?: string;
     owner?: { name: string; email: string; department?: string; approvalLimitUsd?: number };
+    trialStartAt?: string;
+    trialEndsAt?: string;
   }
 ): MarketplaceState {
   if (!globalData) loadState(DEFAULT_TENANT_ID);
