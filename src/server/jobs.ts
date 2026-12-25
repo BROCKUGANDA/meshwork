@@ -251,12 +251,34 @@ async function claimDueJobs(limit: number): Promise<JobRecord[]> {
   return claimed;
 }
 
+/** The claimed record vanished from the cached queue (J4 wipe / manual edit /
+ * concurrent rewrite): re-read the file once before giving up, and sync the
+ * cache so a later save cannot resurrect the desync. Returns false when the
+ * record is gone everywhere; callers must surface that loudly. */
+async function settleVanishedMemoryJob(job: JobRecord, mutate: (fresh: JobRecord) => void): Promise<boolean> {
+  try {
+    const raw = fs.readFileSync(JOBS_FILE, 'utf-8');
+    const fresh = JSON.parse(raw) as JobRecord[];
+    const target = fresh.find((j) => j.id === job.id);
+    if (!target) return false;
+    mutate(target);
+    memoryJobs = fresh;
+    saveMemoryJobs();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function completeJob(job: JobRecord): Promise<void> {
   if (isPgEnabled()) {
-    await query(
+    const res = await query(
       `UPDATE meshwork_jobs SET status = 'done', locked_at = NULL, locked_by = NULL, last_error = NULL, updated_at = now() WHERE id = $1`,
       [job.id]
     );
+    if (res.rowCount === 0) {
+      console.error(`[jobs] completeJob ${job.id} matched 0 rows: the record vanished; terminal state not persisted.`);
+    }
     return;
   }
   const jobs = loadMemoryJobs();
@@ -268,6 +290,16 @@ async function completeJob(job: JobRecord): Promise<void> {
     target.lastError = null;
     target.updatedAt = new Date().toISOString();
     saveMemoryJobs();
+    return;
+  }
+  if (!(await settleVanishedMemoryJob(job, (fresh) => {
+    fresh.status = 'done';
+    fresh.lockedAt = null;
+    fresh.lockedBy = null;
+    fresh.lastError = null;
+    fresh.updatedAt = new Date().toISOString();
+  }))) {
+    console.error(`[jobs] completeJob ${job.id}: queue record vanished; success never persisted and the claim may stay running.`);
   }
 }
 
@@ -276,12 +308,15 @@ async function failJob(job: JobRecord, error: unknown): Promise<void> {
   const dead = job.attempts >= job.maxAttempts;
   const runAfter = new Date(Date.now() + backoffMs(job.attempts)).toISOString();
   if (isPgEnabled()) {
-    await query(
+    const res = await query(
       `UPDATE meshwork_jobs
        SET status = $2, last_error = $3, run_after = $4::timestamptz, locked_at = NULL, locked_by = NULL, updated_at = now()
        WHERE id = $1`,
       [job.id, dead ? 'dead' : 'pending', message, runAfter]
     );
+    if (res.rowCount === 0) {
+      console.error(`[jobs] failJob ${job.id} matched 0 rows: the record vanished; failure never persisted.`);
+    }
     return;
   }
   const jobs = loadMemoryJobs();
@@ -294,6 +329,17 @@ async function failJob(job: JobRecord, error: unknown): Promise<void> {
     target.lockedBy = null;
     target.updatedAt = new Date().toISOString();
     saveMemoryJobs();
+    return;
+  }
+  if (!(await settleVanishedMemoryJob(job, (fresh) => {
+    fresh.status = dead ? 'dead' : 'pending';
+    fresh.lastError = message;
+    fresh.runAfter = runAfter;
+    fresh.lockedAt = null;
+    fresh.lockedBy = null;
+    fresh.updatedAt = new Date().toISOString();
+  }))) {
+    console.error(`[jobs] failJob ${job.id}: queue record vanished; failure never persisted and the claim may stay running.`);
   }
 }
 
@@ -321,9 +367,37 @@ function keepLeaseAlive(job: JobRecord): () => void {
   return () => clearInterval(timer);
 }
 
+/** Per-handler wall-clock budget so a hanging handler cannot wedge the worker forever. */
+function handlerTimeoutMs(): number {
+  const n = Number(process.env.JOB_HANDLER_TIMEOUT_MS || 120_000);
+  return Number.isFinite(n) && n > 0 ? n : 120_000;
+}
+
+async function runHandlerWithTimeout(job: JobRecord, run: () => Promise<void>): Promise<void> {
+  const budget = handlerTimeoutMs();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      run(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Job handler ${job.type} ${job.id} timed out after ${budget}ms and wedged the worker`)),
+          budget
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Process currently due jobs once. Exported for tests and the worker loop. */
-export async function processDueJobs(limit = 10): Promise<{ processed: number; succeeded: number; failed: number }> {
-  if (processing) return { processed: 0, succeeded: 0, failed: 0 };
+export async function processDueJobs(limit = 10): Promise<{ processed: number; succeeded: number; failed: number; skipped?: number }> {
+  if (processing) {
+    // Single-flight: another poll is still running its handlers. Report the
+    // dropped cycle explicitly instead of silent zeros so stalls are visible.
+    return { processed: 0, succeeded: 0, failed: 0, skipped: 1 };
+  }
   processing = true;
   let succeeded = 0;
   let failed = 0;
@@ -338,7 +412,7 @@ export async function processDueJobs(limit = 10): Promise<{ processed: number; s
       }
       const heartbeat = keepLeaseAlive(job);
       try {
-        await handler(job);
+        await runHandlerWithTimeout(job, () => handler(job));
         await completeJob(job);
         succeeded += 1;
       } catch (err) {

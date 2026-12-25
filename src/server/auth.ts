@@ -14,6 +14,13 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
+import {
+  csrfCookieValue,
+  csrfHeaderValue,
+  csrfTokensMatch,
+  ensureCsrfCookie,
+  looksLikeCsrfToken,
+} from './csrf';
 import { isPgEnabled, query, withTransaction } from './db';
 import {
   DEFAULT_TENANT_ID,
@@ -23,12 +30,13 @@ import {
   runWithContext,
   saveState,
 } from './store';
+import { dispatchEmail, getAppUrl } from './email';
 import {
   effectivePlanEntitlements,
-  getBillingPlan,
-  planIdFromOrgPlan,
+  subscriptionKeepsAccess,
   trialActive,
   trialExpired,
+  trialStarted,
 } from '../domain/billing';
 
 export const SESSION_COOKIE = 'mw_session';
@@ -797,6 +805,123 @@ export async function loginAccount(params: {
   return { ...session, context };
 }
 
+// ---------- password reset (stateless HMAC tokens bound to the password hash) ----------
+
+const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
+const RESET_COOLDOWN_MS = 60_000;
+
+function resetTokenSigningSecret(): string {
+  const envSecret = (process.env.RESET_TOKEN_SECRET || '').trim();
+  if (envSecret.length >= 32) return envSecret;
+  const file = path.join(DATA_DIR, 'reset-token-secret.json');
+  try {
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as { secret?: unknown };
+      if (parsed && typeof parsed.secret === 'string' && parsed.secret.length >= 32) return parsed.secret;
+    }
+  } catch {
+    /* fall through to regenerate */
+  }
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ secret }), 'utf-8');
+  } catch {
+    /* in-memory secret only: tokens stay valid for this process lifetime */
+  }
+  return secret;
+}
+
+interface ResetTokenPayload {
+  uid: string;
+  exp: number;
+  /** sha256(passwordHash) prefix: binds the token to the hash in force when issued. */
+  h: string;
+}
+
+function issuePasswordResetToken(userId: string, passwordHash: string | null): string {
+  const secret = resetTokenSigningSecret();
+  const h = crypto.createHash('sha256').update(passwordHash || 'none').digest('hex').slice(0, 16);
+  const payload: ResetTokenPayload = { uid: userId, exp: Date.now() + RESET_TOKEN_TTL_MS, h };
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifyPasswordResetToken(token: string): ResetTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  let payload: ResetTokenPayload;
+  try {
+    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf-8')) as ResetTokenPayload;
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload.uid !== 'string' || typeof payload.exp !== 'number' || typeof payload.h !== 'string') return null;
+  const secret = resetTokenSigningSecret();
+  const expected = crypto.createHmac('sha256', secret).update(body).digest();
+  const presented = Buffer.from(sig, 'base64url');
+  if (expected.length !== presented.length || !crypto.timingSafeEqual(expected, presented)) return null;
+  if (!Number.isFinite(payload.exp) || payload.exp <= Date.now()) return null;
+  return payload;
+}
+
+const resetCooldowns = new Map<string, number>();
+
+/** Send (or cooldown-skip) the password reset email for an existing account. */
+export async function requestPasswordReset(email: string): Promise<{ sent: boolean }> {
+  const user = await findUserByEmail(email);
+  if (!user || !user.password_hash) return { sent: false };
+  const cooldownKey = normalizeEmail(email).toLowerCase();
+  const last = resetCooldowns.get(cooldownKey) || 0;
+  if (Date.now() - last < RESET_COOLDOWN_MS) return { sent: true };
+  resetCooldowns.set(cooldownKey, Date.now());
+  const token = issuePasswordResetToken(user.id, user.password_hash);
+  const memberships = await listUserMemberships(user.id);
+  const tenantId = memberships.length > 0 ? memberships[0].tenantId : DEFAULT_TENANT_ID;
+  const state = loadState(tenantId);
+  const resetUrl = `${getAppUrl()}/reset-password?token=${encodeURIComponent(token)}`;
+  await dispatchEmail(state, {
+    eventType: 'auth.password_reset',
+    to: [user.email],
+    resourceId: `user:${user.id}:password_reset`,
+    idempotencyKey: `auth:password_reset:${cooldownKey}:${Math.floor(Date.now() / 60000)}`,
+    data: { email: user.email, token },
+    details: [{ label: 'Account', value: user.email }],
+    ctaLabel: 'Reset your password',
+    ctaPath: `/reset-password?token=${encodeURIComponent(token)}`,
+  });
+  saveState(state, tenantId);
+  return { sent: true };
+}
+
+/** Apply a verified reset token: new password hash, every existing session revoked. */
+export async function resetPassword(token: string, password: string): Promise<{ ok: boolean; reason?: string }> {
+  const payload = verifyPasswordResetToken(token);
+  if (!payload) return { ok: false, reason: 'INVALID_TOKEN' };
+  const pwProblem = passwordProblem(password);
+  if (pwProblem) return { ok: false, reason: 'WEAK_PASSWORD' };
+  const user = await findUserById(payload.uid);
+  if (!user) return { ok: false, reason: 'INVALID_TOKEN' };
+  const withHash = await findUserByEmail(user.email);
+  const currentHash = withHash ? withHash.password_hash : null;
+  const expectedH = crypto.createHash('sha256').update(currentHash || 'none').digest('hex').slice(0, 16);
+  if (payload.h !== expectedH) return { ok: false, reason: 'STALE_TOKEN' };
+  const newHash = hashPassword(password);
+  if (isPgEnabled()) {
+    await query(`UPDATE meshwork_users SET password_hash = $1 WHERE id = $2`, [newHash, user.id]);
+  } else {
+    const data = loadLocalAuth();
+    const idx = data.users.findIndex((u) => u.id === user.id);
+    if (idx === -1) return { ok: false, reason: 'INVALID_TOKEN' };
+    data.users[idx] = { ...data.users[idx], password_hash: newHash };
+    saveLocalAuth();
+  }
+  await revokeAllSessionsForUser(user.id);
+  return { ok: true };
+}
+
 export async function demoLogin(userAgent?: string): Promise<{ token: string; expiresAt: string; context: AuthContext }> {
   if (!isDemoLoginEnabled()) throw new AuthError('Demo sign-in is disabled for this deployment.', 403, 'DEMO_DISABLED');
   const creds = demoCredentials();
@@ -1095,21 +1220,23 @@ export function extractSessionToken(req: Request): string | null {
  * not shadow a valid x-session-token header, and vice versa the first channel
  * that yields a live session wins.
  */
-export async function resolveRequestSession(req: Request): Promise<{ token: string | null; ctx: AuthContext | null }> {
+export async function resolveRequestSession(req: Request): Promise<{ token: string | null; ctx: AuthContext | null; viaCookie: boolean }> {
   const cookies = parseCookies(req.headers.cookie);
   const secure = cookieSecure();
   const candidates: string[] = [];
   const hostName = sessionCookieName(secure);
   if (cookies[hostName]) candidates.push(cookies[hostName]);
   if (cookies[SESSION_COOKIE] && cookies[SESSION_COOKIE] !== cookies[hostName]) candidates.push(cookies[SESSION_COOKIE]);
+  const cookieChannels = candidates.length;
   const header = (req.header('x-session-token') || '').trim();
   if (header) candidates.push(header);
-  for (const token of candidates) {
+  for (let i = 0; i < candidates.length; i += 1) {
+    const token = candidates[i];
     if (!token) continue;
     const ctx = await getSessionByToken(token);
-    if (ctx) return { token, ctx };
+    if (ctx) return { token, ctx, viaCookie: i < cookieChannels };
   }
-  return { token: null, ctx: null };
+  return { token: null, ctx: null, viaCookie: false };
 }
 
 function isPublicApiRoute(method: string, path: string): boolean {
@@ -1128,6 +1255,8 @@ function isPublicApiRoute(method: string, path: string): boolean {
     ['POST', '/api/v1/auth/demo'],
     ['POST', '/api/v1/auth/logout'],
     ['POST', '/api/v1/auth/switch-tenant'],
+    ['POST', '/api/v1/auth/forgot-password'],
+    ['POST', '/api/v1/auth/reset-password'],
   ];
   if (path.startsWith('/api/v1/auth/')) {
     return authPublic.some(([pm, p]) => pm === m && p === path);
@@ -1137,7 +1266,80 @@ function isPublicApiRoute(method: string, path: string): boolean {
   return false;
 }
 
-const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+export const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+/**
+ * Routes exempt from the double-submit CSRF gate:
+ *  - pre-session auth (login/register/demo/SSO) issue or consume their own
+ *    session token before any CSRF pair exists;
+ *  - signed public webhook receivers authenticate by payload signature, not by
+ *    the session cookie channel, and developer API keys prove themselves.
+ */
+const CSRF_EXEMPT_ROUTES = new Set([
+  'POST /api/v1/auth/login',
+  'POST /api/v1/auth/register',
+  'POST /api/v1/auth/demo',
+  'POST /api/v1/auth/forgot-password',
+  'POST /api/v1/auth/reset-password',
+  'GET /api/v1/auth/config',
+  'GET /api/v1/auth/me',
+  'GET /api/v1/auth/sso/start',
+  'GET /api/v1/auth/sso/callback',
+  'POST /api/v1/auth/sso/callback',
+  'POST /api/v1/webhooks/paystack',
+  'POST /api/v1/webhooks/resend',
+  'POST /api/v1/webhooks/email-provider',
+  'POST /api/v1/a2a/inbox',
+  'POST /api/v1/evaluators/submission',
+]);
+
+function csrfExemptRoute(method: string, path: string): boolean {
+  return CSRF_EXEMPT_ROUTES.has(`${String(method || 'GET').toUpperCase()} ${path}`);
+}
+
+function csrfDeny(res: Response, traceId: unknown): void {
+  res.status(403).json({
+    error: 'Session security token missing or invalid. Reload MESHWORK and try again.',
+    code: 'CSRF_INVALID',
+    traceId,
+  });
+}
+
+/**
+ * A valid developer API key (Bearer or x-api-key) authorizes this exact
+ * request, so its presence proves intent the same way the CSRF pair would.
+ * Checked without metering side effects; authenticateApiKey stays the only
+ * place that meters.
+ */
+async function developerKeyProvesRequest(req: Request, method: string, path: string): Promise<boolean> {
+  const raw = extractApiKeyHeader(req);
+  if (!raw) return false;
+  const presentedHash = crypto.createHash('sha256').update(raw).digest('hex');
+  const found = findApiKeyByHash(presentedHash);
+  if (!found) return false;
+  return apiKeyScopeError(found, method, path) === null;
+}
+
+/**
+ * Double-submit gate for session-cookie-authenticated mutating calls reached
+ * through public routes (logout, tenant switch). Returns false after sending
+ * 403 CSRF_INVALID when the token pair is missing or mismatched.
+ */
+async function sessionCookieCsrfGate(req: Request, res: Response): Promise<boolean> {
+  const path = requestPath(req);
+  const { ctx, viaCookie } = await resolveRequestSession(req);
+  if (!ctx || !viaCookie) return true;
+  if (!MUTATING.has(req.method)) return true;
+  if (csrfExemptRoute(req.method, path)) return true;
+  if (await developerKeyProvesRequest(req, req.method, path)) return true;
+  const cookieTok = csrfCookieValue(req);
+  const headerTok = csrfHeaderValue(req);
+  if (!looksLikeCsrfToken(cookieTok) || !csrfTokensMatch(headerTok, cookieTok)) {
+    csrfDeny(res, res.getHeader('X-Request-Id'));
+    return false;
+  }
+  return true;
+}
 
 /** Role policy for first-party sessions. API keys are governed by scopes. */
 export function roleCanAccess(role: Role, method: string, path: string): boolean {
@@ -1195,13 +1397,32 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
     // Public routes authenticate independently (signed webhooks, callbacks,
     // login/registration endpoints read their own session token when needed).
     if (isPublicApiRoute(req.method, path)) {
+      // Session-cookie-authenticated mutating public routes that are not
+      // pre-session (logout, tenant switch) still need the double-submit token.
+      if (MUTATING.has(req.method) && !csrfExemptRoute(req.method, path)) {
+        if (!(await sessionCookieCsrfGate(req, res))) return;
+      }
       runWithContext({ tenantId: DEFAULT_TENANT_ID, authType: 'system' }, () => next());
       return;
     }
 
     // 1) First-party session (cookie channel first, header bearer second)
-    const { token, ctx } = await resolveRequestSession(req);
+    const { token, ctx, viaCookie } = await resolveRequestSession(req);
     if (ctx) {
+        // Double-submit CSRF gate for session-cookie-authenticated mutating
+        // calls: the readable csrf_token cookie must be echoed verbatim in
+        // X-CSRF-Token (constant-time compare). Developer API keys prove the
+        // request themselves and are exempt; pre-session auth routes and
+        // signed public webhook receivers never reach this branch.
+        ensureCsrfCookie(req, res, cookieSecure());
+        if (viaCookie && MUTATING.has(req.method) && !csrfExemptRoute(req.method, path) && !(await developerKeyProvesRequest(req, req.method, path))) {
+          const cookieTok = csrfCookieValue(req);
+          const headerTok = csrfHeaderValue(req);
+          if (!looksLikeCsrfToken(cookieTok) || !csrfTokensMatch(headerTok, cookieTok)) {
+            csrfDeny(res, traceId);
+            return;
+          }
+        }
         if (!roleCanAccess(ctx.role, req.method, path)) {
           res.status(403).json({
             error: `Your role (${ctx.role}) does not permit this action.`,
@@ -1280,13 +1501,9 @@ function trialGateDeny(res: Response, traceId: unknown): void {
   });
 }
 
-function tenantHasActivePaidSubscription(state: { subscriptions?: Array<{ status?: string; planId?: string }> }): boolean {
+function tenantHasActivePaidSubscription(state: { subscriptions?: Array<{ status?: string; planId?: string; currentPeriodEnd?: string }> }): boolean {
   const subs = state.subscriptions || [];
-  return subs.some((s) => {
-    if (s.status !== 'active') return false;
-    const plan = getBillingPlan(planIdFromOrgPlan(s.planId || ''));
-    return Boolean(plan && plan.monthlyPriceUsd > 0);
-  });
+  return subs.some((s) => subscriptionKeepsAccess({ status: s.status, planId: s.planId, currentPeriodEnd: s.currentPeriodEnd }));
 }
 
 /**
@@ -1314,12 +1531,16 @@ export function trialAccessGate(req: Request, res: Response, next: NextFunction)
     try {
       state = loadState(tenantId);
     } catch {
-      return next();
+      // Fail closed: a tenant partition that cannot load must never bypass the gate.
+      res.status(503).json({ error: 'Tenant state is unavailable; access denied.', code: 'STATE_UNAVAILABLE', traceId });
+      return;
     }
     const org = state?.organization;
     if (!org || !org.trialStartAt) return next();
     if (trialActive({ organization: org })) return next();
-    if (!trialExpired({ organization: org })) return next();
+    // Ungated pre-trial access only inside a started trial window; a
+    // future-dated trialStartAt is clamped to now by trialActive/trialStarted.
+    if (!trialExpired({ organization: org }) && trialStarted({ organization: org })) return next();
     if (tenantHasActivePaidSubscription(state)) return next();
     const entitlements = effectivePlanEntitlements({ organization: org });
     const hasCollaboration =
@@ -1327,7 +1548,8 @@ export function trialAccessGate(req: Request, res: Response, next: NextFunction)
     const isCollaborationRoute = path.startsWith('/api/v1/workspaces');
     if (entitlements.monthlyPriceUsd === 0) {
       // Free plan fallback: keep free-tier access, gate live collaboration per entitlements.
-      if (isCollaborationRoute && !hasCollaboration) return trialGateDeny(res, traceId);
+      // Read-only workspace views stay reachable so expired trials can see their data.
+      if (isCollaborationRoute && !hasCollaboration && req.method !== 'GET') return trialGateDeny(res, traceId);
       return next();
     }
     // Paid plan without an active subscription after trial expiry.
@@ -1394,17 +1616,23 @@ export function requiredScopeForRequest(method: string, path: string): string | 
   return null;
 }
 
-export async function authenticateApiKey(rawKey: string, method: string, path: string): Promise<ApiKeyAuthResult> {
-  const presentedHash = crypto.createHash('sha256').update(rawKey).digest('hex');
-  const found = findApiKeyByHash(presentedHash);
-  if (!found) {
-    return { ok: false, status: 401, error: 'Invalid or revoked API key. Mint a new scoped key in the Developer portal.', code: 'INVALID_API_KEY' };
-  }
+interface ApiKeyScopeError { status: number; error: string; code: string }
+
+/**
+ * Pure scope/privilege gate shared by the API-key branch and the CSRF
+ * exemption: a developer key that would authorize this request proves intent,
+ * so session-authenticated calls carrying it skip the double-submit check.
+ * Metering/audit side effects stay in authenticateApiKey only.
+ */
+function apiKeyScopeError(
+  found: { key: { name: string; scopes: string[] } },
+  method: string,
+  path: string
+): ApiKeyScopeError | null {
   const scope = requiredScopeForRequest(method, path);
   const wildcard = found.key.scopes.includes('*');
   if (scope && !found.key.scopes.includes(scope) && !wildcard) {
     return {
-      ok: false,
       status: 403,
       error: `API key "${found.key.name}" does not include the required scope "${scope}".`,
       code: 'INSUFFICIENT_SCOPE',
@@ -1413,17 +1641,31 @@ export async function authenticateApiKey(rawKey: string, method: string, path: s
   // Privileged surfaces stay closed to developer keys even under a wildcard
   // scope: org membership, admin, evals/exports and billing mutations are
   // first-party session actions.
-  const privileged = /\/members(\/|$)/.test(path.replace(/^\/api\/v1/, '')) && MUTATING.has(method.toUpperCase())
-    || /^\/api\/v1\/admin\//.test(path)
-    || /^\/api\/v1\/(evals|export)\//.test(path);
+  const privileged =
+    (/\/members(\/|$)/.test(path.replace(/^\/api\/v1/, '')) && MUTATING.has(method.toUpperCase())) ||
+    /^\/api\/v1\/admin\//.test(path) ||
+    /^\/api\/v1\/(evals|export)\//.test(path);
   if (privileged && !found.key.scopes.includes('admin:all')) {
     return {
-      ok: false,
       status: 403,
       error: `API key "${found.key.name}" cannot perform privileged platform actions. Sign in as an Owner or Security Officer.`,
       code: 'API_KEY_ROLE_DENIED',
     };
   }
+  return null;
+}
+
+export async function authenticateApiKey(rawKey: string, method: string, path: string): Promise<ApiKeyAuthResult> {
+  const presentedHash = crypto.createHash('sha256').update(rawKey).digest('hex');
+  const found = findApiKeyByHash(presentedHash);
+  if (!found) {
+    return { ok: false, status: 401, error: 'Invalid or revoked API key. Mint a new scoped key in the Developer portal.', code: 'INVALID_API_KEY' };
+  }
+  const scopeError = apiKeyScopeError(found, method, path);
+  if (scopeError) {
+    return { ok: false as const, ...scopeError };
+  }
+  const scope = requiredScopeForRequest(method, path);
   return runWithContext({ tenantId: found.tenantId, authType: 'apiKey', apiKeyId: found.key.id, role: 'API Key' }, () => {
     const state = loadState(found.tenantId);
     const { consumeApiCall, QuotaExceededError } = requireBillingQuota();

@@ -5,6 +5,7 @@ import { getBillingAddon, getBillingPlan } from '../domain/billing';
 import { MwBrandGlyph } from '../components/mw/MwMarks';
 import { MwButton, MwStatusText, formatShortDate } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError, friendlyText } from '../lib/friendlyError';
 import { isSafeExternalUrl } from '../components/mw/urlSafety';
 
 export const CheckoutPage: React.FC<{
@@ -30,7 +31,7 @@ export const CheckoutPage: React.FC<{
       setInvoice(res.invoice);
       setError('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load checkout transaction.');
+      setError(friendlyError(err, 'Unable to load checkout transaction.'));
     } finally {
       setLoading(false);
     }
@@ -55,10 +56,10 @@ export const CheckoutPage: React.FC<{
       if (res.transaction.status === 'success') {
         onToast('Payment verified and entitlements activated.');
       } else {
-        onToast(res.message || `Paystack status: ${res.transaction.status}`, res.transaction.status === 'pending' ? 'success' : 'error');
+        onToast(friendlyText(res.message || `Paystack status: ${res.transaction.status}`, 'Payment status unavailable'), res.transaction.status === 'pending' ? 'success' : 'error');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Verification failed', 'error');
+      onToast(friendlyError(err, 'Verification failed'), 'error');
       await load();
     } finally {
       setBusy(null);
@@ -90,12 +91,13 @@ export const CheckoutPage: React.FC<{
       if (res.subscription) setSubscription(res.subscription);
       await onRefresh();
       if (outcome === 'success') {
-        onToast('Sandbox payment completed — no charge was made.');
+        onToast('Sandbox payment completed — no charge was made.', 'success');
+        onNavigate('/app/billing');
       } else {
         onToast('Sandbox payment declined. No plan change was made.', 'error');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Sandbox checkout request failed', 'error');
+      onToast(friendlyError(err, 'Sandbox checkout request failed'), 'error');
       await load();
     } finally {
       setBusy(null);

@@ -1038,7 +1038,11 @@ export function buildDisputeResolutionLedgerEntries(params: {
   }
   const total = Math.round(Math.max(0, params.heldAmountUsd) * 100) / 100;
   const buyerPct = Math.max(0, Math.min(100, params.buyerSplitPercent));
-  const buyerRefundUsd = Math.round(total * (buyerPct / 100) * 100) / 100;
+  const buyerRawUsd = total * (buyerPct / 100);
+  const buyerRefundUsd =
+    buyerPct > 0 && buyerRawUsd > 0 && Math.round(buyerRawUsd * 100) / 100 === 0
+      ? Math.min(0.01, total) // rounding lost the buyer's cents below one cent: keep the minimum cent
+      : Math.round(buyerRawUsd * 100) / 100;
   const operatorReleaseUsd = Math.round((total - buyerRefundUsd) * 100) / 100;
   const feeBreakdown = calculateFeeBreakdown(operatorReleaseUsd, params.contract.platformFeeRate);
   const platformFeeUsd = feeBreakdown.platformFeeUsd;
@@ -1094,6 +1098,32 @@ export function buildDisputeResolutionLedgerEntries(params: {
       provider: params.providerName,
       jurisdiction: params.jurisdiction,
       description: `Dispute ${params.disputeId} platform fee on released amount`,
+      timestamp: params.nowIso,
+      reconciled: true,
+    });
+  }
+  // Zero-guard splits can round to entries that debit less than the escrow holds
+  // (tiny held amounts, rounding), leaving funds stuck in liability:dispute_escrow.
+  // Mirror the hold: sweep any shortfall out of escrow so resolution always
+  // releases exactly what was held, even when every split rounds to zero cents.
+  const escrowDebited = entries.reduce(
+    (sum, e) => sum + (e.debitAccount === escrowAccount ? Math.round(e.amountUsd * 100) / 100 : 0),
+    0
+  );
+  const shortfall = Math.round((total - escrowDebited) * 100) / 100;
+  if (shortfall > 0) {
+    entries.push({
+      id: `LED-${params.contract.id}-DSP-${params.disputeId}-SWEEP`,
+      idempotencyKey: `dispute:${params.disputeId}:resolve:sweep:${shortfall}`,
+      contractId: params.contract.id,
+      txType: 'settlement',
+      debitAccount: escrowAccount,
+      creditAccount: `payable:operator:${operatorSlug}`,
+      amountUsd: shortfall,
+      currency: 'USD',
+      provider: params.providerName,
+      jurisdiction: params.jurisdiction,
+      description: `Dispute ${params.disputeId} escrow sweep of rounding residual ($${shortfall.toLocaleString()})`,
       timestamp: params.nowIso,
       reconciled: true,
     });

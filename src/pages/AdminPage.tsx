@@ -10,6 +10,7 @@ import {
   formatUsd,
 } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 
 interface AdminPageProps {
   state: MarketplaceState;
@@ -63,7 +64,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
       await onRefresh();
       onToast(`Agent verification updated (${action}).`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Update failed', 'error');
+      onToast(friendlyError(err, 'Update failed'), 'error');
     }
   };
 
@@ -80,7 +81,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
       await onRefresh();
       onToast(`Verified ${pendingAgents.length} pending specialist(s).`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Bulk verification failed', 'error');
+      onToast(friendlyError(err, 'Bulk verification failed'), 'error');
     } finally {
       setBusyBulk(false);
     }
@@ -98,7 +99,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
       await onRefresh();
       onToast('Capability taxonomy extended without code deployment.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Taxonomy update failed', 'error');
+      onToast(friendlyError(err, 'Taxonomy update failed'), 'error');
     }
   };
 
@@ -110,7 +111,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
       await onRefresh();
       onToast(`Removed skill "${skill}" from taxonomy.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to remove skill', 'error');
+      onToast(friendlyError(err, 'Failed to remove skill'), 'error');
     }
   };
 
@@ -137,7 +138,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
           : 'Dispute resolved and audit record appended.'
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Dispute update failed', 'error');
+      onToast(friendlyError(err, 'Dispute update failed'), 'error');
     }
   };
 
@@ -153,7 +154,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
       await onRefresh();
       onToast('Evidence note attached to dispute record.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not attach evidence', 'error');
+      onToast(friendlyError(err, 'Could not attach evidence'), 'error');
     }
   };
 
@@ -164,7 +165,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ state, onRefresh, onToast 
       await onRefresh();
       onToast('Demo exchange state reset to baseline seed.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Reset failed', 'error');
+      onToast(friendlyError(err, 'Reset failed'), 'error');
     }
   };
 

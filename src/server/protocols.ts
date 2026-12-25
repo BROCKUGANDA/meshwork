@@ -9,6 +9,8 @@
  */
 
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import type { AgentProfile, MarketplaceState } from '../domain/types';
 import { assertSafeOutboundUrl } from './net';
 import { registerJobHandler, type JobRecord } from './jobs';
@@ -17,7 +19,39 @@ import { DEFAULT_TENANT_ID, listTenantStates, loadState, runWithContext, saveSta
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 
 const seenCallbackReplays = new Map<string, number>();
-const seenMessageIds = new Set<string>();
+
+// Durable messageId dedupe: persisted so a process restart cannot re-accept a
+// replayed callback. Bounded to the newest 1000 ids on disk.
+const A2A_SEEN_IDS_FILE = process.env.A2A_SEEN_IDS_FILE || path.join(process.cwd(), '.data', 'a2a-seen-message-ids.json');
+let seenMessageIdsCache: Set<string> | null = null;
+
+function seenMessageIdsStore(): Set<string> {
+  if (seenMessageIdsCache) return seenMessageIdsCache;
+  let ids: string[] = [];
+  try {
+    if (fs.existsSync(A2A_SEEN_IDS_FILE)) {
+      const raw: unknown = JSON.parse(fs.readFileSync(A2A_SEEN_IDS_FILE, 'utf-8'));
+      if (Array.isArray(raw)) ids = raw.filter((k): k is string => typeof k === 'string');
+    }
+  } catch {
+    ids = [];
+  }
+  seenMessageIdsCache = new Set(ids.slice(-1000));
+  return seenMessageIdsCache;
+}
+
+function persistSeenMessageIds(): void {
+  const set = seenMessageIdsCache;
+  if (!set) return;
+  try {
+    fs.mkdirSync(path.dirname(A2A_SEEN_IDS_FILE), { recursive: true });
+    const tmp = `${A2A_SEEN_IDS_FILE}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(set).slice(-1000)), 'utf-8');
+    fs.renameSync(tmp, A2A_SEEN_IDS_FILE);
+  } catch {
+    /* best-effort dedupe persistence */
+  }
+}
 
 export function agentTransportSecret(): string {
   const secret = process.env.A2A_SIGNING_SECRET || process.env.MESHWORK_AGENT_SECRET;
@@ -85,6 +119,40 @@ async function readJsonOrSse(response: Response): Promise<unknown> {
   }
 }
 
+/** Fetch with redirect:'manual' but follow same-origin redirects (http→https,
+ * path moves) once per hop so legitimate redirects are not mislabeled hard
+ * failures. Cross-origin or unsafe hops are exposed as-is. */
+async function fetchWithSameOriginRedirect(url: string, init: RequestInit): Promise<Response> {
+  let current = url;
+  for (let hop = 0; ; hop += 1) {
+    const response = await fetch(current, { ...init, redirect: 'manual' });
+    if (response.status >= 300 && response.status < 400 && hop < 5) {
+      const location = response.headers.get('location');
+      if (location) {
+        try {
+          const next = new URL(location, current);
+          if (next.origin === new URL(current).origin) {
+            await assertSafeOutboundUrl(next.toString());
+            current = next.toString();
+            continue;
+          }
+        } catch {
+          /* fall through: expose the 3xx as-is */
+        }
+      }
+    }
+    return response;
+  }
+}
+
+/** Honest failure label: a leftover cross-origin 3xx is a redirect, not a plain HTTP error. */
+function transportHttpFailure(status: number): string {
+  if (status >= 300 && status < 400) {
+    return `Agent endpoint redirected (HTTP ${status}) to another origin; cross-origin redirects are not followed.`;
+  }
+  return `Agent endpoint responded HTTP ${status}.`;
+}
+
 export interface A2ADispatchResult {
   ok: boolean;
   httpStatus: number;
@@ -146,7 +214,7 @@ export async function sendA2AMessage(
   };
   const body = JSON.stringify(envelope);
   const startedAt = Date.now();
-  const response = await fetch(url.toString(), {
+  const response = await fetchWithSameOriginRedirect(url.toString(), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -158,12 +226,11 @@ export async function sendA2AMessage(
     },
     body,
     signal: AbortSignal.timeout(Number(process.env.AGENT_TRANSPORT_TIMEOUT_MS || 15_000)),
-    redirect: 'manual',
   });
   const latencyMs = Date.now() - startedAt;
   const payload = await readJsonOrSse(response);
   if (!response.ok) {
-    throw new Error(`Agent endpoint responded HTTP ${response.status}.`);
+    throw new Error(transportHttpFailure(response.status));
   }
   const record = (payload || {}) as { error?: { message?: string; code?: number }; result?: Record<string, unknown> };
   if (record.error) {
@@ -183,19 +250,32 @@ export async function sendA2AMessage(
 export async function discoverAgentCard(agent: AgentProfile): Promise<Record<string, unknown>> {
   const endpoint = await assertSafeOutboundUrl(agent.endpointUrl);
   const cardUrl = new URL('/.well-known/agent.json', endpoint.origin);
-  const response = await fetch(cardUrl.toString(), {
+  const response = await fetchWithSameOriginRedirect(cardUrl.toString(), {
     method: 'GET',
     headers: { Accept: 'application/json', 'A2A-Version': '1.0' },
     signal: AbortSignal.timeout(Number(process.env.AGENT_TRANSPORT_TIMEOUT_MS || 10_000)),
-    redirect: 'manual',
   });
-  if (!response.ok) throw new Error(`Agent card discovery returned HTTP ${response.status}.`);
+  if (!response.ok) {
+    throw new Error(
+      response.status >= 300 && response.status < 400
+        ? `Agent card discovery redirected (HTTP ${response.status}) to another origin; not followed.`
+        : `Agent card discovery returned HTTP ${response.status}.`
+    );
+  }
   const card = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!card || typeof card !== 'object') throw new Error('Agent card was not a JSON object.');
   if (typeof card.name !== 'string' || typeof card.url !== 'string') {
     throw new Error('Agent card is missing required "name" or "url" fields.');
   }
   return card;
+}
+
+/** Honest MCP failure label for leftover cross-origin redirects. */
+function mcpHttpFailure(status: number): string {
+  if (status >= 300 && status < 400) {
+    return `redirected (HTTP ${status}) to another origin; cross-origin redirects are not followed.`;
+  }
+  return `responded HTTP ${status}.`;
 }
 
 async function mcpRpc(
@@ -218,19 +298,18 @@ async function mcpRpc(
     'X-Meshwork-Agent-Id': agent.id,
   };
   if (options?.sessionId) headers['Mcp-Session-Id'] = options.sessionId;
-  const response = await fetch(url.toString(), {
+  const response = await fetchWithSameOriginRedirect(url.toString(), {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(Number(process.env.AGENT_TRANSPORT_TIMEOUT_MS || 10_000)),
-    redirect: 'manual',
   });
   const sessionId = response.headers.get('mcp-session-id') || options?.sessionId;
   if (options?.notification) {
-    if (!response.ok) throw new Error(`MCP notification failed (HTTP ${response.status}).`);
+    if (!response.ok) throw new Error(`MCP notification failed ${mcpHttpFailure(response.status)}`);
     return { json: null, sessionId };
   }
-  if (!response.ok) throw new Error(`MCP endpoint responded HTTP ${response.status}.`);
+  if (!response.ok) throw new Error(`MCP endpoint ${mcpHttpFailure(response.status)}`);
   const json = (await readJsonOrSse(response)) as { error?: { message?: string }; result?: unknown } | null;
   if (json && json.error) throw new Error(`MCP error: ${json.error.message || 'unknown error'}`);
   return { json, sessionId };
@@ -305,11 +384,10 @@ export async function probeAgentTransport(agent: AgentProfile): Promise<Transpor
   if (!agent.protocols.includes('A2A/1.0') && !agent.protocols.includes('MCP/2025-03')) {
     try {
       const url = await assertSafeOutboundUrl(agent.endpointUrl);
-      const response = await fetch(url.toString(), {
+      const response = await fetchWithSameOriginRedirect(url.toString(), {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(Number(process.env.AGENT_TRANSPORT_TIMEOUT_MS || 10_000)),
-        redirect: 'manual',
       });
       notes.push(`HTTPS endpoint responded HTTP ${response.status}`);
       httpsOk = response.ok;
@@ -378,6 +456,12 @@ export async function dispatchDelegationJob(job: JobRecord): Promise<void> {
         callbackUrl,
         callbackSecret: delegation.callbackSecret,
       });
+      // R34 TOCTOU: cancellation may have landed while the message was on the
+      // wire; re-check the terminal guard inside the write path so a lost
+      // cancellation cannot be overwritten by this success.
+      if (delegation.status !== 'active') {
+        return;
+      }
       delegation.dispatchStatus = 'sent';
       delegation.remoteTaskId = result.remoteTaskId;
       const now = new Date().toISOString();
@@ -402,6 +486,11 @@ export async function dispatchDelegationJob(job: JobRecord): Promise<void> {
       });
       saveState(state, job.tenantId);
     } catch (err) {
+      // R34: cancellation landing while the send failed must not be overwritten
+      // by the failure bookkeeping either.
+      if (delegation.status !== 'active') {
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Dispatch failed';
       const dead = job.attempts >= job.maxAttempts;
       delegation.dispatchStatus = dead ? 'failed' : 'queued';
@@ -452,7 +541,14 @@ export function registerProtocolRoutes(
   const { sendError, broadcastEvent } = helpers;
 
   app.post('/api/v1/a2a/inbox', async (req, res) => {
-    const rawBody = (req as import('express').Request & { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body || {}));
+    const rawReq = req as import('express').Request & { rawBody?: Buffer };
+    if (!rawReq.rawBody || !Buffer.isBuffer(rawReq.rawBody)) {
+      // R35: fail closed — signing over re-serialized bytes can differ from the
+      // sender's body, so a missing raw-body middleware is a misconfiguration, not
+      // something to paper over.
+      return sendError(res, 500, 'Raw body middleware not mounted; refusing to verify a re-serialized body.', 'RAW_BODY_MISSING');
+    }
+    const rawBody = rawReq.rawBody;
     const timestamp = req.header('x-meshwork-timestamp') || '';
     const signature = req.header('x-meshwork-signature') || '';
     const rpcEarly = (req.body || {}) as { params?: { tenantId?: string } };
@@ -529,23 +625,30 @@ export function registerProtocolRoutes(
     const tenantId = params.tenantId || '';
     const messageId = params.message?.messageId;
     if (typeof messageId === 'string' && messageId) {
-      if (seenMessageIds.has(messageId)) {
+      if (seenMessageIdsStore().has(messageId)) {
         return res.json({
           jsonrpc: '2.0',
           id: rpc.id ?? null,
           result: { accepted: false, reason: 'Duplicate messageId; callback already processed.' },
         });
       }
-      seenMessageIds.add(messageId);
-      if (seenMessageIds.size > 2000) {
-        const entries = Array.from(seenMessageIds);
-        seenMessageIds.clear();
-        entries.slice(-1000).forEach((k) => seenMessageIds.add(k));
+      const seen = seenMessageIdsStore();
+      seen.add(messageId);
+      persistSeenMessageIds();
+      if (seen.size > 2000) {
+        const entries = Array.from(seen);
+        seen.clear();
+        entries.slice(-1000).forEach((k) => seen.add(k));
+        persistSeenMessageIds();
       }
     }
     const text = (params.message?.parts || []).map((p) => p.text || '').join(' ').trim() || params.status?.message || 'Agent callback received';
     if (!workspaceId || !tenantId) {
-      return res.json({ jsonrpc: '2.0', id: rpc.id ?? null, result: { accepted: false, reason: 'Missing workspaceId/tenantId metadata.' } });
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: rpc.id ?? null,
+        result: { accepted: false, reason: 'Missing workspaceId/tenantId metadata.', status: { state: 'rejected', reason: 'Missing workspaceId/tenantId metadata.' } },
+      });
     }
     const result = await runWithContext({ tenantId, authType: 'system' }, () => {
       const state = loadState(tenantId);
@@ -553,6 +656,11 @@ export function registerProtocolRoutes(
       if (!ws) return { accepted: false, reason: 'Workspace not found for tenant.' };
       const now = new Date().toISOString();
       const delegation = params.delegationId ? ws.delegations.find((d) => d.id === params.delegationId) : undefined;
+      if (delegation && delegation.status !== 'active') {
+        // R37: a late callback for a terminal/cancelled delegation must not be
+        // accepted, acked, evented or audited again.
+        return { accepted: false, reason: 'Delegation is terminal; callback ignored.' };
+      }
       if (delegation && delegation.callbackSecret) {
         const delegationOk = verifyHmacSignature({ secret: delegation.callbackSecret, timestamp, rawBody, signature });
         const platformOk =
@@ -569,7 +677,8 @@ export function registerProtocolRoutes(
         }
       }
       if (delegation) {
-        delegation.dispatchStatus = 'acknowledged';
+        // R37: terminal/cancelled delegations must not be flipped acknowledged.
+        if (delegation.status === 'active') delegation.dispatchStatus = 'acknowledged';
       }
       ws.events.unshift({
         id: `evt-${crypto.randomBytes(4).toString('hex')}`,
@@ -594,7 +703,17 @@ export function registerProtocolRoutes(
       return { accepted: true, workspaceId, delegationId: delegation?.id };
     });
     broadcastEvent({ type: 'a2a.inbound', summary: `Inbound A2A update for workspace ${workspaceId}`, timestamp: new Date().toISOString() });
-    res.json({ jsonrpc: '2.0', id: rpc.id ?? null, result: { status: { state: 'completed' }, ...result } });
+    // R36: label rejections honestly — accepted callbacks complete, rejections are rejected (non-2xx).
+    const accepted = Boolean(result && result.accepted !== false);
+    const rejectionReason = accepted ? undefined : ((result as { reason?: string })?.reason ?? 'Callback rejected.');
+    res.status(accepted ? 200 : 400).json({
+      jsonrpc: '2.0',
+      id: rpc.id ?? null,
+      result: {
+        ...result,
+        status: accepted ? { state: 'completed' } : { state: 'rejected', reason: rejectionReason },
+      },
+    });
   });
 
   app.post('/api/v1/agents/:id/transport/discover', async (req, res) => {
@@ -606,7 +725,9 @@ export function registerProtocolRoutes(
     if (!agent) return sendError(res, 404, 'Agent not found.', 'NOT_FOUND');
     const probe = await probeAgentTransport(agent);
     const now = new Date().toISOString();
-    agent.lastHeartbeatAt = now;
+    // R33: only a successful probe refreshes the heartbeat; a failed probe must
+    // not leave the agent stale-alive for health/routing consumers.
+    if (probe.ok) agent.lastHeartbeatAt = now;
     if (probe.mcpTools) agent.mcpTools = probe.mcpTools;
     const status = probe.ok ? 'healthy' : 'unreachable';
     state.healthPings.unshift({

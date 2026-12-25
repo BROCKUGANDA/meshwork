@@ -1,4 +1,5 @@
 import React from 'react';
+import { friendlyError } from '../../lib/friendlyError';
 
 interface MwErrorBoundaryProps {
   children: React.ReactNode;
@@ -38,7 +39,7 @@ export class MwErrorBoundary extends React.Component<MwErrorBoundaryProps, MwErr
               MESHWORK hit a render error in {this.props.name || 'this view'}. The error has been logged; reload to recover.
             </p>
             <p className="text-xs font-mono text-[var(--mw-color-danger)] break-all">
-              {this.state.error ? String(this.state.error.message || this.state.error) : 'Unknown render error'}
+              {this.state.error ? friendlyError(this.state.error, 'Something went wrong while rendering this view.') : 'Unknown render error'}
             </p>
             <button
               type="button"

@@ -3,7 +3,8 @@ import { CheckCircle2, Download, GitBranch, MessageSquare, Pause, Play, Plus, Sh
 import type { CollaborationPattern, MarketplaceState } from '../domain/types';
 import { MwExecutionGraph } from '../components/mw/MwExecutionGraph';
 import { MwButton, MwEmptyState, MwModal, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
-import { apiRequest } from '../lib/api';
+import { ApiError, apiFetch, apiRequest, friendlyResponseError } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { downloadJsonBlob } from '../lib/download';
 
 interface WorkspacePageProps {
@@ -97,7 +98,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       setScopedTask('');
       onToast('Scoped A2A delegation authorized and added to topology.');
     } catch (err) {
-      setDelegateError(err instanceof Error ? err.message : 'Delegation blocked');
+      setDelegateError(friendlyError(err, 'Delegation blocked'));
     }
   };
 
@@ -113,7 +114,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       await onRefresh();
       onToast(`Checkpoint marked ${decision.replace('_', ' ')}.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Approval update failed', 'error');
+      onToast(friendlyError(err, 'Approval update failed'), 'error');
     }
   };
 
@@ -130,9 +131,9 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
         form.append('summary', evSummary);
         form.append('criterion', evCriterion);
         form.append('submittedBy', submittedBy);
-        const res = await fetch(`/api/v1/workspaces/${ws.id}/artifacts`, { method: 'POST', body: form });
+        const res = await apiFetch(`/api/v1/workspaces/${ws.id}/artifacts`, { method: 'POST', body: form, headers: {} });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data?.error || `Upload failed (${res.status})`);
+        if (!res.ok) throw new ApiError(friendlyResponseError(res, data), res.status, data?.code);
         await onRefresh();
         setEvidenceOpen(false);
         setEvTitle('');
@@ -156,7 +157,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
         onToast('Artifact hash and verification evidence recorded.');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Evidence upload failed', 'error');
+      onToast(friendlyError(err, 'Evidence upload failed'), 'error');
     } finally {
       setUploadingEvidence(false);
     }
@@ -169,7 +170,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
       await onRefresh();
       onToast('Deliverables accepted. Idempotent double-entry settlement and reputation event posted.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Settlement failed', 'error');
+      onToast(friendlyError(err, 'Settlement failed'), 'error');
     } finally {
       setSettling(false);
     }

@@ -4,6 +4,8 @@ import type { MarketplaceState } from '../domain/types';
 import { computeTrustScore } from '../domain/engine';
 import { MwButton, MwModal, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { MwLoadMore } from '../components/mw/MwLoadMore';
 
 interface VerificationPageProps {
   state: MarketplaceState;
@@ -18,6 +20,8 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
   onToast,
   onNavigate,
 }) => {
+  const [evalRunLimit, setEvalRunLimit] = useState(6);
+  const [jobLimit, setJobLimit] = useState(10);
   const [disputeOpen, setDisputeOpen] = useState(false);
   const [contractId, setContractId] = useState(state.contracts[0]?.id || '');
   const [reason, setReason] = useState('');
@@ -69,7 +73,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
         } Verified status still requires independent review.`
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Eval failed', 'error');
+      onToast(friendlyError(err, 'Eval failed'), 'error');
     } finally {
       setRunningEval(false);
     }
@@ -91,7 +95,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
       await onRefresh();
       onToast(`Independent verification job ${res.job.id} queued for ${requiredEvaluators} evaluator(s). ${res.verificationRunsRemaining} run(s) left.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to request independent verification', 'error');
+      onToast(friendlyError(err, 'Unable to request independent verification'), 'error');
     } finally {
       setRequestingJob(false);
     }
@@ -104,7 +108,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
       await onRefresh();
       onToast(`Retry queued for verification job ${jobId}.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to retry verification job', 'error');
+      onToast(friendlyError(err, 'Unable to retry verification job'), 'error');
     } finally {
       setRetryingJobId(null);
     }
@@ -136,7 +140,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
       await onRefresh();
       onToast(`Evaluator ${res.evaluator.name} registered.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to register evaluator', 'error');
+      onToast(friendlyError(err, 'Unable to register evaluator'), 'error');
     } finally {
       setRegisteringEvaluator(false);
     }
@@ -154,7 +158,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
       setReason('');
       onToast('Dispute hold opened and linked contract frozen.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to open dispute', 'error');
+      onToast(friendlyError(err, 'Unable to open dispute'), 'error');
     }
   };
 
@@ -268,7 +272,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.evalRuns.slice(0, 6).map((r) => (
+              {state.evalRuns.slice(0, evalRunLimit).map((r) => (
                 <tr key={r.id}>
                   <td className="py-2.5 pr-4 font-medium text-[var(--mw-color-text-primary)]">{r.agentName} · {r.skill}</td>
                   <td className="py-2.5 px-3 text-[var(--mw-color-text-secondary)]">{r.suiteName}</td>
@@ -280,6 +284,13 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
             </tbody>
           </table>
         </div>
+        <MwLoadMore
+          shown={Math.min(evalRunLimit, state.evalRuns.length)}
+          total={state.evalRuns.length}
+          step={6}
+          onShowMore={() => setEvalRunLimit((l) => l + 6)}
+          label="Show older eval runs"
+        />
       </section>
 
       {/* Independent Evaluator Network */}
@@ -357,6 +368,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
             No independent verification jobs yet. Select a specialist and capability above to dispatch a multi-evaluator review.
           </p>
         ) : (
+          <>
           <div className="overflow-x-auto rounded-[12px] border border-[var(--mw-color-border-subtle)]">
             <table className="w-full min-w-[780px] text-xs text-left">
               <thead className="border-b border-[var(--mw-color-border-subtle)] text-[var(--mw-color-text-muted)]">
@@ -369,7 +381,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-                {state.verificationJobs.slice(0, 10).map((job) => {
+                {state.verificationJobs.slice(0, jobLimit).map((job) => {
                   const submitted = job.assignments.filter((a) => a.status === 'submitted').length;
                   const hasRetryable = job.status !== 'completed' && job.assignments.some((a) => ['pending', 'failed'].includes(a.status));
                   return (
@@ -423,6 +435,14 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
               </tbody>
             </table>
           </div>
+          <MwLoadMore
+            shown={Math.min(jobLimit, state.verificationJobs.length)}
+            total={state.verificationJobs.length}
+            step={10}
+            onShowMore={() => setJobLimit((l) => l + 10)}
+            label="Show older verification jobs"
+          />
+          </>
         )}
 
         {/* Evaluator directory + registration */}

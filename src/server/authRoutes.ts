@@ -18,6 +18,8 @@ import {
   loginAccount,
   parseCookies,
   registerAccount,
+  requestPasswordReset,
+  resetPassword,
   resolveRequestSession,
   revokeAllSessionsForUser,
   revokeSessionToken,
@@ -142,6 +144,39 @@ export function registerAuthRoutes(app: Express, helpers: AuthRouteHelpers): voi
       if (err instanceof AuthError) return sendError(res, err.status, err.message, err.code);
       console.error('[auth] register error:', err instanceof Error ? err.message : err);
       sendError(res, 500, 'Unable to create your account right now.', 'AUTH_INTERNAL_ERROR');
+    }
+  });
+
+  app.post('/api/v1/auth/forgot-password', async (req: Request, res: Response) => {
+    const schema = z.object({ email: z.string().email() });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return sendError(res, 400, 'Please enter a valid email address.', 'VALIDATION_ERROR');
+    try {
+      await requestPasswordReset(parsed.data.email);
+      // One friendly sentence for every outcome: account existence is never revealed.
+      res.json({ ok: true, message: 'If an account exists for that email, a reset link has been sent.' });
+    } catch (err) {
+      console.error('[auth] forgot-password error:', err instanceof Error ? err.message : err);
+      sendError(res, 500, 'Unable to request a password reset right now.', 'AUTH_INTERNAL_ERROR');
+    }
+  });
+
+  app.post('/api/v1/auth/reset-password', async (req: Request, res: Response) => {
+    const schema = z.object({ token: z.string().min(16), password: z.string().min(10).max(200) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return sendError(res, 400, 'Please enter a new password.', 'VALIDATION_ERROR');
+    try {
+      const outcome = await resetPassword(parsed.data.token, parsed.data.password);
+      if (!outcome.ok) {
+        if (outcome.reason === 'WEAK_PASSWORD') {
+          return sendError(res, 400, 'Please choose a stronger password - at least 10 characters with a letter and a number.', 'WEAK_PASSWORD');
+        }
+        return sendError(res, 400, 'This password reset link is invalid or has already been used - request a new one.', 'INVALID_RESET_TOKEN');
+      }
+      res.json({ ok: true, message: 'Your password was reset. Sign in with your new password.' });
+    } catch (err) {
+      console.error('[auth] reset-password error:', err instanceof Error ? err.message : err);
+      sendError(res, 500, 'Unable to reset your password right now.', 'AUTH_INTERNAL_ERROR');
     }
   });
 

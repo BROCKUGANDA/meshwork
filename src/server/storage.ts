@@ -20,7 +20,7 @@ import { dispatchEmail, recipientsFor } from './email';
 import { enqueueWebhookEvent } from './webhooks';
 import { indexArtifact } from './semanticSearch';
 import { loadState, saveState } from './store';
-import { consumeStorageUpload, QuotaExceededError, sendQuotaError } from './billingRoutes';
+import { consumeStorageUpload, QuotaExceededError, refundStorageBytes, sendQuotaError } from './billingRoutes';
 
 interface StorageConfig {
   endpoint: string;
@@ -346,6 +346,17 @@ export function registerStorageRoutes(
             rollbackState();
           } catch {
             /* in-memory revert is best-effort */
+          }
+        }
+        if (!persisted) {
+          // The failed attempt never stored the bytes it metered: refund them so
+          // the quota keeps counting only bytes actually stored.
+          try {
+            const refundState = loadState();
+            const failedBytes = (req.file && req.file.size) || 0;
+            if (failedBytes > 0) refundStorageBytes(refundState, failedBytes);
+          } catch {
+            /* refund is best-effort */
           }
         }
         sendError(res, 502, 'Object storage upload failed.', 'STORAGE_UPLOAD_FAILED');

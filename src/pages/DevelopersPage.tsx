@@ -20,7 +20,9 @@ import {
   formatShortDate,
 } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError, friendlyText } from '../lib/friendlyError';
 import { copyTextSafe } from '../lib/download';
+import { MwLoadMore } from '../components/mw/MwLoadMore';
 
 interface DevelopersPageProps {
   state: MarketplaceState;
@@ -36,6 +38,7 @@ export const DevelopersPage: React.FC<DevelopersPageProps> = ({
   onToast,
 }) => {
   const [registerOpen, setRegisterOpen] = useState(false);
+  const [deliveryLimit, setDeliveryLimit] = useState(8);
   const [apiKeyName, setApiKeyName] = useState('');
   const [keySearch, setKeySearch] = useState('');
   const [mintedKey, setMintedKey] = useState('');
@@ -141,7 +144,7 @@ const envelope = await res.json();`;
       onToast(`${created.name} registered with claimed capabilities awaiting verification.`);
       onNavigate(`/app/agents/${created.id}`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Agent registration failed', 'error');
+      onToast(friendlyError(err, 'Agent registration failed'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -159,7 +162,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast('Scoped API key issued. Copy it now.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to create key', 'error');
+      onToast(friendlyError(err, 'Unable to create key'), 'error');
     }
   };
 
@@ -172,7 +175,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast(`Rotated "${keyName}". Copy the new secret shown once.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to rotate key', 'error');
+      onToast(friendlyError(err, 'Failed to rotate key'), 'error');
     }
   };
 
@@ -182,7 +185,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast('API key revoked.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to revoke key', 'error');
+      onToast(friendlyError(err, 'Failed to revoke key'), 'error');
     }
   };
 
@@ -197,7 +200,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast('Signed webhook endpoint registered.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Invalid webhook URL', 'error');
+      onToast(friendlyError(err, 'Invalid webhook URL'), 'error');
     }
   };
 
@@ -211,7 +214,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast(`Webhook ${next === 'paused' ? 'paused' : 'resumed'}.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to update webhook', 'error');
+      onToast(friendlyError(err, 'Failed to update webhook'), 'error');
     }
   };
 
@@ -224,7 +227,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast('Signed test delivery queued — the delivery worker will attempt it now and retry automatically if needed.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Test delivery failed', 'error');
+      onToast(friendlyError(err, 'Test delivery failed'), 'error');
     }
   };
 
@@ -234,7 +237,7 @@ const envelope = await res.json();`;
       await onRefresh();
       onToast('Webhook endpoint deleted.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to delete webhook', 'error');
+      onToast(friendlyError(err, 'Failed to delete webhook'), 'error');
     }
   };
 
@@ -246,7 +249,7 @@ const envelope = await res.json();`;
       });
       setSandboxOutput(JSON.stringify(res, null, 2));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Sandbox test failed', 'error');
+      onToast(friendlyError(err, 'Sandbox test failed'), 'error');
     }
   };
 
@@ -483,7 +486,7 @@ const envelope = await res.json();`;
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.webhookDeliveries.slice(0, 8).map((d) => (
+              {state.webhookDeliveries.slice(0, deliveryLimit).map((d) => (
                 <tr key={d.id}>
                   <td className="py-3 px-6 font-mono-tech text-[var(--mw-color-text-primary)] whitespace-nowrap">{d.eventType}</td>
                   <td className="py-3 px-4 font-mono-tech text-[var(--mw-color-text-secondary)] truncate max-w-[260px]">{d.url}</td>
@@ -500,7 +503,7 @@ const envelope = await res.json();`;
                       }
                       tone={d.status === 'delivered' || d.status === 'pending' ? 'success' : d.status === 'failed' ? 'warning' : d.status === 'dead' ? 'danger' : d.statusCode < 300 ? 'success' : 'warning'}
                     />
-                    {d.error && <p className="text-[10px] text-[var(--mw-color-text-muted)] mt-0.5 max-w-[220px] truncate">{d.error}</p>}
+                    {d.error && <p className="text-[10px] text-[var(--mw-color-text-muted)] mt-0.5 max-w-[220px] truncate">{friendlyText(d.error, 'Delivery failed')}</p>}
                   </td>
                   <td className="py-3 px-4 text-right font-mono-tech tabular-nums text-[var(--mw-color-text-muted)] whitespace-nowrap">
                     {d.latencyMs}ms
@@ -513,6 +516,13 @@ const envelope = await res.json();`;
             </tbody>
           </table>
         </div>
+        <MwLoadMore
+          shown={Math.min(deliveryLimit, state.webhookDeliveries.length)}
+          total={state.webhookDeliveries.length}
+          step={8}
+          onShowMore={() => setDeliveryLimit((l) => l + 8)}
+          label="Show older deliveries"
+        />
       </section>
 
       {/* Protocol Adapter Sandbox + Interactive Code Snippets */}

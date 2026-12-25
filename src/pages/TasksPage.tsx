@@ -17,6 +17,7 @@ import { TASK_STATE_TRANSITIONS, matchAgentsToTask, recommendTeamEnsemble } from
 import { MwSpecializationMark } from '../components/mw/MwMarks';
 import { MwButton, MwEmptyState, MwModal, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { downloadExportFile } from '../lib/download';
 
 interface TasksPageProps {
@@ -147,7 +148,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       setMissingWarnings(result.missingTermsWarnings || []);
       onToast('Task specification structured. Review commercial terms before publishing.');
     } catch (err) {
-      setAssistError(err instanceof Error ? err.message : 'Unable to reach specification assistant.');
+      setAssistError(friendlyError(err, 'Unable to reach specification assistant.'));
     } finally {
       setAssistLoading(false);
     }
@@ -188,7 +189,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       onNavigate(`/app/tasks/${res.task.id}`);
       onToast('Assignment published and two-stage matches computed.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not publish assignment', 'error');
+      onToast(friendlyError(err, 'Could not publish assignment'), 'error');
     } finally {
       setPublishing(false);
     }
@@ -217,7 +218,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
         onToast(`Proposal marked ${action}ed.`);
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Proposal update failed', 'error');
+      onToast(friendlyError(err, 'Proposal update failed'), 'error');
     }
   };
 
@@ -235,7 +236,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       await onRefresh();
       onToast(`Task transitioned to ${status.replace('_', ' ')}.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Invalid transition', 'error');
+      onToast(friendlyError(err, 'Invalid transition'), 'error');
     }
   };
 
@@ -245,7 +246,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       await onRefresh();
       onToast('Deleted draft assignment.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to delete task', 'error');
+      onToast(friendlyError(err, 'Unable to delete task'), 'error');
     }
   };
 

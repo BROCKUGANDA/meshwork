@@ -23,8 +23,9 @@ import {
   X,
 } from 'lucide-react';
 import type { CapabilityCategory, MarketplaceState, PublicMetrics } from './domain/types';
-import { getBillingPlan, planIdFromOrgPlan } from './domain/billing';
+import { getBillingPlan, planIdFromOrgPlan, trialActive } from './domain/billing';
 import { ApiError, apiRequest } from './lib/api';
+import { friendlyError } from './lib/friendlyError';
 import { LoginPage, type AuthPayload } from './pages/LoginPage';
 import { MwBrandGlyph } from './components/mw/MwMarks';
 import { MwCommandPalette } from './components/mw/MwCommandPalette';
@@ -46,6 +47,8 @@ import { TeamsPage } from './pages/TeamsPage';
 import { ActivityPage } from './pages/ActivityPage';
 import { BillingPage } from './pages/BillingPage';
 import { CheckoutPage } from './pages/CheckoutPage';
+import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
+import { ResetPasswordPage } from './pages/ResetPasswordPage';
 
 const NAV_GROUPS = [
   {
@@ -122,6 +125,9 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; tone: 'success' | 'error' } | null>(null);
+  const [trialTick, setTrialTick] = useState(Date.now());
+  const [sseDisconnected, setSseDisconnected] = useState(false);
+  const [sseRetryKey, setSseRetryKey] = useState(0);
 
   const showToast = useCallback((message: string, tone: 'success' | 'error' = 'success') => {
     setToast({ message, tone });
@@ -168,7 +174,7 @@ export default function App() {
           setMetrics(nextMetrics);
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Unable to load MESHWORK control plane');
+        if (!cancelled) setError(friendlyError(err, 'Unable to load MESHWORK control plane'));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -195,6 +201,13 @@ export default function App() {
     const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (themeMeta) themeMeta.setAttribute('content', isDark ? '#0B0908' : '#F5F2EE');
   }, [isDark]);
+
+  // Refresh the trial countdown label once a minute while a trial window exists.
+  useEffect(() => {
+    if (!state?.organization?.trialEndsAt) return;
+    const timer = window.setInterval(() => setTrialTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, [state?.organization?.trialEndsAt]);
 
   // Listen to SSE live execution updates once authenticated.
   // Bounded reconnect with backoff, one debounced resync refresh per burst, and a
@@ -240,6 +253,7 @@ export default function App() {
       es = new EventSource('/api/v1/events/stream');
       es.onopen = () => {
         attempts = 0;
+        setSseDisconnected(false);
         if (resyncOnOpen) {
           resyncOnOpen = false;
           debouncedRefresh();
@@ -264,6 +278,7 @@ export default function App() {
         if (attempts >= MAX_RECONNECT_ATTEMPTS) {
           // Give up reconnecting until the session reloads or refreshes state;
           // never retry forever against a dead or 401 endpoint.
+          setSseDisconnected(true);
           stop();
           return;
         }
@@ -290,7 +305,7 @@ export default function App() {
       window.removeEventListener('visibilitychange', onVisible);
       stop();
     };
-  }, [auth?.authenticated, refresh]);
+  }, [auth?.authenticated, refresh, sseRetryKey]);
 
   const handleAuthenticated = useCallback(
     async (payload: AuthPayload, redirectTo: string) => {
@@ -308,7 +323,7 @@ export default function App() {
         navigate(redirectTo || '/app/overview');
         showToast(`Signed in as ${payload.user.name} · ${payload.tenant.name}`);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load your workspace.');
+        setError(friendlyError(err, 'Unable to load your workspace.'));
       }
     },
     // navigate is defined below but stable; showToast is stable.
@@ -341,10 +356,10 @@ export default function App() {
         await refresh();
         showToast(`Switched to ${payload.tenant.name}`);
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Unable to switch organization', 'error');
+        showToast(friendlyError(err, 'Unable to switch organization'), 'error');
         // Surface the failure so the spinner branch is never permanent: the
         // `error && !state` retry screen replaces it.
-        setError(err instanceof Error ? err.message : 'Unable to switch organization');
+        setError(friendlyError(err, 'Unable to switch organization'));
       }
     },
     [refresh, showToast, setError]
@@ -450,6 +465,22 @@ export default function App() {
             {toast.message}
           </div>
         )}
+      </MwErrorBoundary>
+    );
+  }
+
+  if (normPathname === '/forgot-password') {
+    return (
+      <MwErrorBoundary name="forgot-password">
+        <ForgotPasswordPage />
+      </MwErrorBoundary>
+    );
+  }
+
+  if (normPathname === '/reset-password') {
+    return (
+      <MwErrorBoundary name="reset-password">
+        <ResetPasswordPage />
       </MwErrorBoundary>
     );
   }
@@ -613,6 +644,7 @@ export default function App() {
         <BillingPage
           state={state}
           initialPlanId={searchParams.get('plan') || undefined}
+          initialInterval={searchParams.get('interval') === 'annual' ? 'annual' : undefined}
           onRefresh={refresh}
           onNavigate={navigate}
           onToast={showToast}
@@ -661,11 +693,37 @@ export default function App() {
     );
   };
 
+  const trialRemainingLabel = (endsAt: string, now: number = Date.now()): string => {
+    const ms = new Date(endsAt).getTime() - now;
+    if (!Number.isFinite(ms) || ms <= 0) return 'less than a minute';
+    const days = Math.floor(ms / 86_400_000);
+    const hours = Math.floor((ms % 86_400_000) / 3_600_000);
+    const minutes = Math.floor((ms % 3_600_000) / 60_000);
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m`;
+    return 'less than a minute';
+  };
+
   const trialUpgradeBanner = (() => {
     if (!state) return null;
     const org = state.organization;
     if (!org?.trialStartAt || !org?.trialEndsAt) return null;
     if (Date.now() < new Date(org.trialEndsAt).getTime()) return null;
+    const paid = (state.subscriptions || []).some((s) => {
+      if (s.status !== 'active') return false;
+      const plan = getBillingPlan(planIdFromOrgPlan(s.planId || ''));
+      return Boolean(plan && plan.monthlyPriceUsd > 0);
+    });
+    if (paid) return null;
+    return true;
+  })();
+
+  const trialCountdownBanner = (() => {
+    if (!state) return null;
+    const org = state.organization;
+    if (!org?.trialStartAt || !org?.trialEndsAt) return null;
+    if (!trialActive({ organization: org })) return null;
     const paid = (state.subscriptions || []).some((s) => {
       if (s.status !== 'active') return false;
       const plan = getBillingPlan(planIdFromOrgPlan(s.planId || ''));
@@ -682,7 +740,19 @@ export default function App() {
           <span>Your 2-day trial has ended — upgrade to keep access to live collaboration.</span>
           <button
             type="button"
-            onClick={() => navigate('/app/billing')}
+            onClick={() => navigate('/app/billing?plan=enterprise_growth')}
+            className="px-2.5 py-1 rounded-[8px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-[11px] font-semibold"
+          >
+            Upgrade now
+          </button>
+        </div>
+      )}
+      {trialCountdownBanner && (
+        <div className="w-full bg-[var(--mw-color-accent-primary)]/10 border-b border-[var(--mw-color-accent-primary)]/30 px-4 py-2 text-xs font-medium text-[var(--mw-color-text-primary)] flex items-center justify-center gap-3 flex-wrap">
+          <span>Your 2-day trial ends in {trialRemainingLabel(state?.organization.trialEndsAt || '', trialTick)} — upgrade anytime to keep access.</span>
+          <button
+            type="button"
+            onClick={() => navigate('/app/billing?plan=enterprise_growth')}
             className="px-2.5 py-1 rounded-[8px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-[11px] font-semibold"
           >
             Upgrade now
@@ -954,6 +1024,30 @@ export default function App() {
             >
               Update billing
             </button>
+          </div>
+        )}
+
+        {sseDisconnected && auth?.authenticated && (
+          <div className="mx-4 sm:mx-8 mt-4 rounded-[10px] border border-[var(--mw-color-danger)]/40 bg-[var(--mw-color-danger)]/10 px-4 py-2.5 flex items-center justify-between gap-3 text-xs sm:text-sm">
+            <span className="text-[var(--mw-color-danger)] font-medium">
+              Live updates disconnected — reconnecting stopped after repeated failures.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSseRetryKey((k) => k + 1)}
+                className="mw-press rounded-[8px] border border-[var(--mw-color-danger)] px-3 py-1.5 text-[var(--mw-color-danger)] font-medium hover:bg-[var(--mw-color-danger)]/10 transition-colors"
+              >
+                Reconnect
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="mw-press rounded-[8px] border border-[var(--mw-color-danger)] px-3 py-1.5 text-[var(--mw-color-danger)] font-medium hover:bg-[var(--mw-color-danger)]/10 transition-colors"
+              >
+                Reload
+              </button>
+            </div>
           </div>
         )}
 

@@ -611,7 +611,7 @@ export interface WebhookDeliveryLog {
   payloadSummary: string;
   deliveredAt: string;
   eventId?: string;
-  status?: 'pending' | 'delivered' | 'failed' | 'dead';
+  status?: 'pending' | 'delivered' | 'failed' | 'dead' | 'duplicate';
   attempts?: number;
   error?: string;
   nextAttemptAt?: string;
@@ -947,6 +947,8 @@ export interface BillingAccountState {
   apiCreditsRemaining: number;
   apiCallsBilledOverage: number;
   storageBytesUsed: number;
+  /** Period boundary (subscription currentPeriodEnd, else calendar month) whose cycle meters were last reset. */
+  cycleResetKey?: string;
   storageGrantedMb: number;
   emailsSentThisCycle: number;
   emailsGranted: number;
@@ -958,6 +960,8 @@ export interface BillingAccountState {
   activeWorkspaces: number;
   /** Billable usage overage arrears, USD per meter id (task-5 overage invoicing). */
   overageUsd: Record<string, number>;
+  /** Stable invoice sequence counter (invoice ring caps evict rows; length-derived numbers recycle). */
+  invoiceSeq?: number;
   /** Refused/billable overage units per meter id, for draft invoice line items. */
   overageUnits: Record<string, number>;
   paystackPlanCodes: Record<

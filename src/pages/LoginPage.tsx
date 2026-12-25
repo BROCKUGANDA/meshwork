@@ -11,6 +11,8 @@ import {
 } from 'lucide-react';
 import { MwBrandGlyph, MwSpecializationMark } from '../components/mw/MwMarks';
 import { apiRequest } from '../lib/api';
+import { friendlyError, friendlyText } from '../lib/friendlyError';
+import { loginSchema, registerSchema, validateFields, type FieldErrors } from '../lib/fieldValidation';
 
 export interface AuthPayload {
   authenticated: true;
@@ -38,6 +40,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
   const [organizationName, setOrganizationName] = useState('');
   const [busy, setBusy] = useState<'login' | 'register' | null>(null);
   const [error, setError] = useState('');
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
+
+  const clearFieldError = (path: string) => {
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+  };
   const [config, setConfig] = useState({
     demoLoginEnabled: false,
     ssoEnabled: false,
@@ -60,6 +71,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
   const submitSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const errors = validateFields(loginSchema, { email: email.trim(), password });
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      return;
+    }
+    setFieldErrors({});
     setBusy('login');
     try {
       const payload = await apiRequest<AuthPayload>('/api/v1/auth/login', {
@@ -68,7 +85,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
       });
       await onAuthenticated(payload, targetAfterLogin());
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setError(friendlyError(err, 'Unable to sign in.'));
     } finally {
       setBusy(null);
     }
@@ -77,12 +94,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
   const submitRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const hasLetter = /[A-Za-z]/.test(password);
-    const hasNumber = /\d/.test(password);
-    if (password.length < 10 || !hasLetter || !hasNumber) {
-      setError('Password must be at least 10 characters and include a letter and a number.');
+    const errors = validateFields(registerSchema, {
+      name: name.trim(),
+      email: email.trim(),
+      password,
+      organizationName: organizationName.trim(),
+    });
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
       return;
     }
+    setFieldErrors({});
     setBusy('register');
     try {
       const payload = await apiRequest<AuthPayload>('/api/v1/auth/register', {
@@ -97,7 +119,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
       await onAuthenticated(payload, targetAfterLogin());
       onToast?.('Your account is ready — your 2-day trial has started. Upgrade before it ends to keep access.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create your account.');
+      setError(friendlyError(err, 'Unable to create your account.'));
     } finally {
       setBusy(null);
     }
@@ -162,14 +184,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
               <div className="flex items-center gap-1 p-1 rounded-[10px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] mb-6">
                 <button
                   type="button"
-                  onClick={() => { setMode('signin'); setError(''); }}
+                  onClick={() => { setMode('signin'); setError(''); setFieldErrors({}); }}
                   className={`flex-1 px-3 py-2 rounded-[8px] text-xs font-semibold transition-colors ${mode === 'signin' ? 'bg-[var(--mw-color-background-elevated)] text-[var(--mw-color-text-primary)]' : 'text-[var(--mw-color-text-muted)] hover:text-[var(--mw-color-text-primary)]'}`}
                 >
                   Sign in
                 </button>
                 <button
                   type="button"
-                  onClick={() => { setMode('register'); setError(''); }}
+                  onClick={() => { setMode('register'); setError(''); setFieldErrors({}); }}
                   className={`flex-1 px-3 py-2 rounded-[8px] text-xs font-semibold transition-colors ${mode === 'register' ? 'bg-[var(--mw-color-background-elevated)] text-[var(--mw-color-text-primary)]' : 'text-[var(--mw-color-text-muted)] hover:text-[var(--mw-color-text-primary)]'}`}
                 >
                   Create organization
@@ -187,7 +209,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
 
               {(error || ssoError) && (
                 <div role="alert" className="mt-4 rounded-[10px] border border-[var(--mw-color-danger)]/40 bg-[var(--mw-color-danger)]/10 px-3.5 py-2.5 text-xs text-[var(--mw-color-danger)]">
-                  {error || ssoError}
+                  {error || (ssoError ? friendlyText(ssoError, 'Single sign-on failed - please try again.') : '')}
                 </div>
               )}
 
@@ -199,15 +221,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                       <Mail className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--mw-color-text-muted)]" />
                       <input
                         id="login-email"
-                        type="email"
+                        type="text"
+                        inputMode="email"
                         autoComplete="email"
                         required
                         value={email}
-                        onChange={(e) => setEmail(e.target.value)}
+                        onChange={(e) => { setEmail(e.target.value); clearFieldError('email'); }}
                         placeholder="you@company.com"
-                        className="w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm focus:border-[var(--mw-color-accent-primary)] outline-none"
+                        className={`w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border text-sm focus:border-[var(--mw-color-accent-primary)] outline-none ${fieldErrors.email ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
                       />
                     </div>
+                    {fieldErrors.email && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{fieldErrors.email}</p>}
                   </div>
                   <div className="space-y-1.5">
                     <label htmlFor="login-password" className="text-xs font-medium text-[var(--mw-color-text-secondary)]">Password</label>
@@ -219,10 +243,16 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                         autoComplete="current-password"
                         required
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={(e) => { setPassword(e.target.value); clearFieldError('password'); }}
                         placeholder="••••••••••"
-                        className="w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm focus:border-[var(--mw-color-accent-primary)] outline-none"
+                        className={`w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border text-sm focus:border-[var(--mw-color-accent-primary)] outline-none ${fieldErrors.password ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
                       />
+                    </div>
+                    {fieldErrors.password && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{fieldErrors.password}</p>}
+                    <div className="flex justify-end">
+                      <a href="/forgot-password" className="text-[11px] text-[var(--mw-color-accent-primary)] hover:underline">
+                        Forgot password?
+                      </a>
                     </div>
                   </div>
                   <button
@@ -243,10 +273,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                         id="reg-name"
                         required
                         value={name}
-                        onChange={(e) => setName(e.target.value)}
+                        onChange={(e) => { setName(e.target.value); clearFieldError('name'); }}
                         placeholder="Your name"
-                        className="w-full h-[42px] px-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm focus:border-[var(--mw-color-accent-primary)] outline-none"
+                        className={`w-full h-[42px] px-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border text-sm focus:border-[var(--mw-color-accent-primary)] outline-none ${fieldErrors.name ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
                       />
+                      {fieldErrors.name && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{fieldErrors.name}</p>}
                     </div>
                     <div className="space-y-1.5">
                       <label htmlFor="reg-org" className="text-xs font-medium text-[var(--mw-color-text-secondary)]">Organization</label>
@@ -256,11 +287,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                           id="reg-org"
                           required
                           value={organizationName}
-                          onChange={(e) => setOrganizationName(e.target.value)}
+                          onChange={(e) => { setOrganizationName(e.target.value); clearFieldError('organizationName'); }}
                           placeholder="Company name"
-                          className="w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm focus:border-[var(--mw-color-accent-primary)] outline-none"
+                          className={`w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border text-sm focus:border-[var(--mw-color-accent-primary)] outline-none ${fieldErrors.organizationName ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
                         />
                       </div>
+                      {fieldErrors.organizationName && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{fieldErrors.organizationName}</p>}
                     </div>
                   </div>
                   <div className="space-y-1.5">
@@ -269,15 +301,17 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                       <Mail className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--mw-color-text-muted)]" />
                       <input
                         id="reg-email"
-                        type="email"
+                        type="text"
+                        inputMode="email"
                         autoComplete="email"
                         required
                         value={email}
-                        onChange={(e) => setEmail(e.target.value)}
+                        onChange={(e) => { setEmail(e.target.value); clearFieldError('email'); }}
                         placeholder="you@company.com"
-                        className="w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm focus:border-[var(--mw-color-accent-primary)] outline-none"
+                        className={`w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border text-sm focus:border-[var(--mw-color-accent-primary)] outline-none ${fieldErrors.email ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
                       />
                     </div>
+                    {fieldErrors.email && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{fieldErrors.email}</p>}
                   </div>
                   <div className="space-y-1.5">
                     <label htmlFor="reg-password" className="text-xs font-medium text-[var(--mw-color-text-secondary)]">Password</label>
@@ -288,13 +322,13 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                         type="password"
                         autoComplete="new-password"
                         required
-                        minLength={10}
                         value={password}
-                        onChange={(e) => setPassword(e.target.value)}
+                        onChange={(e) => { setPassword(e.target.value); clearFieldError('password'); }}
                         placeholder="At least 10 characters with a number"
-                        className="w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm focus:border-[var(--mw-color-accent-primary)] outline-none"
+                        className={`w-full h-[42px] pl-9 pr-3 rounded-[9px] bg-[var(--mw-color-background-inset)] border text-sm focus:border-[var(--mw-color-accent-primary)] outline-none ${fieldErrors.password ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
                       />
                     </div>
+                    {fieldErrors.password && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{fieldErrors.password}</p>}
                     <p className="text-[11px] text-[var(--mw-color-text-muted)]">Use at least 10 characters including a letter and a number.</p>
                   </div>
                   <button

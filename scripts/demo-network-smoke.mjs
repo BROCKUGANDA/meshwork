@@ -24,6 +24,7 @@ const check = (cond, label, detail = '') => {
 };
 
 let cookie = '';
+let csrfToken = '';
 const login = await fetch(`${BASE}/api/v1/auth/demo`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -36,11 +37,23 @@ for (const raw of setCookies) {
 }
 check(login.status === 200 && Boolean(cookie), 'demo session established');
 
+// Warm the session once so the control plane issues the readable CSRF cookie.
+{
+  const warm = await fetch(`${BASE}/api/v1/state`, { headers: { Cookie: cookie } });
+  const warmCookies = typeof warm.headers.getSetCookie === 'function' ? warm.headers.getSetCookie() : [];
+  for (const raw of warmCookies) {
+    const c = raw.match(/csrf_token=([^;]+)/);
+    if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
+  }
+}
+
 async function api(path, { method = 'GET', body } = {}) {
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase());
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers: {
-      Cookie: cookie,
+      Cookie: csrfToken ? `${cookie}; csrf_token=${csrfToken}` : cookie,
+      ...(mutating && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,

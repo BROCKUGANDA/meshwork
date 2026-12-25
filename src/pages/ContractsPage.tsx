@@ -12,6 +12,7 @@ import {
 import type { Contract, InvoiceRecord, MarketplaceState } from '../domain/types';
 import { computeContractSlaMetrics } from '../domain/engine';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { downloadExportFile } from '../lib/download';
 import {
   MwButton,
@@ -108,7 +109,7 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
           : `Milestone updated to ${status}.`
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to update milestone', 'error');
+      onToast(friendlyError(err, 'Unable to update milestone'), 'error');
     } finally {
       setBusy(false);
     }
@@ -133,7 +134,7 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
       setAmendMilestone('');
       onToast('Contract change order recorded in immutable history.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Amendment failed', 'error');
+      onToast(friendlyError(err, 'Amendment failed'), 'error');
     } finally {
       setBusy(false);
     }
@@ -153,7 +154,7 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
       setCancelReason('');
       onToast(`Contract closed. Refunded ${formatUsd(res.refundAmountUsd)} to buyer ledger.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Cancellation failed', 'error');
+      onToast(friendlyError(err, 'Cancellation failed'), 'error');
     } finally {
       setBusy(false);
     }
@@ -166,7 +167,7 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
       );
       setInvoiceModal(inv);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to load invoice', 'error');
+      onToast(friendlyError(err, 'Failed to load invoice'), 'error');
     }
   };
 
@@ -175,7 +176,7 @@ export const ContractsPage: React.FC<ContractsPageProps> = ({
       await downloadExportFile('contracts', format);
       onToast(`Downloaded contracts export (${format.toUpperCase()}).`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Export failed', 'error');
+      onToast(friendlyError(err, 'Export failed'), 'error');
     }
   };
 

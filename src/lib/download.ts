@@ -2,10 +2,19 @@
  * Client-side export & clipboard helpers
  */
 
+import { ApiError, apiFetch, friendlyResponseError } from './api';
+
 export async function downloadExportFile(entity: string, format: 'csv' | 'json' = 'csv'): Promise<void> {
-  const res = await fetch(`/api/v1/export/${encodeURIComponent(entity)}?format=${format}`);
+  const res = await apiFetch(`/api/v1/export/${encodeURIComponent(entity)}?format=${format}`);
   if (!res.ok) {
-    throw new Error(`Export failed (${res.status})`);
+    const text = await res.text();
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    throw new ApiError(friendlyResponseError(res, data), res.status, data?.code);
   }
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);

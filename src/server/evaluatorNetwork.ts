@@ -621,14 +621,28 @@ export function registerEvaluatorNetwork(app: Express, helpers: NetworkHelpers):
     }
     const now = new Date().toISOString();
     const retryIds: string[] = [];
+    const dispatchedStaleAfterMs = Number(process.env.EVAL_DISPATCHED_RETRY_AFTER_MS || 15 * 60_000);
+    const staleCutoff = Date.now() - (Number.isFinite(dispatchedStaleAfterMs) && dispatchedStaleAfterMs > 0 ? dispatchedStaleAfterMs : 15 * 60_000);
     for (const assignment of job.assignments) {
       if (assignment.status === 'failed' || assignment.status === 'pending') {
         assignment.status = 'pending';
         assignment.error = undefined;
         retryIds.push(assignment.evaluatorId);
+        continue;
+      }
+      if (
+        assignment.status === 'dispatched' &&
+        assignment.dispatchedAt &&
+        new Date(assignment.dispatchedAt).getTime() <= staleCutoff
+      ) {
+        // Stuck dispatched evaluator (accepted then died before submit): retry it
+        // so the quorum is not stuck waiting forever.
+        assignment.status = 'pending';
+        assignment.error = undefined;
+        retryIds.push(assignment.evaluatorId);
       }
     }
-    if (retryIds.length === 0) return sendError(res, 409, 'No failed or pending assignments to retry.', 'NOTHING_TO_RETRY');
+    if (retryIds.length === 0) return sendError(res, 409, 'No failed, pending or stuck dispatched assignments to retry.', 'NOTHING_TO_RETRY');
     job.status = 'queued';
     job.updatedAt = now;
     saveState(state);

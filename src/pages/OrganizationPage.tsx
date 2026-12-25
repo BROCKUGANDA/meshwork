@@ -10,7 +10,10 @@ import {
   formatUsd,
 } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { downloadExportFile } from '../lib/download';
+import { MwLoadMore } from '../components/mw/MwLoadMore';
+import { governanceSchema, inviteSchema, validateFields, type FieldErrors } from '../lib/fieldValidation';
 
 interface OrganizationPageProps {
   state: MarketplaceState;
@@ -48,9 +51,42 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
   const [inviteLimit, setInviteLimit] = useState(2500);
 
   const [limitDrafts, setLimitDrafts] = useState<Record<string, number>>({});
+  const [auditLimit, setAuditLimit] = useState(15);
+
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteFieldErrors, setInviteFieldErrors] = useState<FieldErrors>({});
+  const [govFieldErrors, setGovFieldErrors] = useState<FieldErrors>({});
+
+  const clearGovFieldError = (path: string) => {
+    setGovFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+  };
+
+  const clearInviteFieldError = (path: string) => {
+    setInviteFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+  };
 
   const savePolicies = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (policyBusy) return;
+    const govErrors = validateFields(governanceSchema, {
+      monthlyBudgetUsd: Number(budget),
+      requireHumanApprovalAboveUsd: Number(approvalThreshold),
+    });
+    if (Object.keys(govErrors).length > 0) {
+      setGovFieldErrors(govErrors);
+      return;
+    }
+    setGovFieldErrors({});
+    setPolicyBusy(true);
     try {
       await apiRequest('/api/v1/organization', {
         method: 'PATCH',
@@ -63,7 +99,9 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast('Organization governance policy updated.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Policy update failed', 'error');
+      onToast(friendlyError(err, 'Policy update failed'), 'error');
+    } finally {
+      setPolicyBusy(false);
     }
   };
 
@@ -76,7 +114,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast('Approved agent allowlist updated.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Allowlist update failed', 'error');
+      onToast(friendlyError(err, 'Allowlist update failed'), 'error');
     }
   };
 
@@ -89,7 +127,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast(`Protocol ${protocol} policy updated.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Protocol update failed', 'error');
+      onToast(friendlyError(err, 'Protocol update failed'), 'error');
     }
   };
 
@@ -102,7 +140,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast(`Data retention set to ${retentionDays} days.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Retention update failed', 'error');
+      onToast(friendlyError(err, 'Retention update failed'), 'error');
     }
   };
 
@@ -116,12 +154,25 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast('Notification preferences updated.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Preference update failed', 'error');
+      onToast(friendlyError(err, 'Preference update failed'), 'error');
     }
   };
 
   const handleInviteMember = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inviteBusy) return;
+    const inviteErrors = validateFields(inviteSchema, {
+      name: inviteName.trim(),
+      email: inviteEmail.trim(),
+      department: inviteDept.trim(),
+      approvalLimitUsd: Number(inviteLimit),
+    });
+    if (Object.keys(inviteErrors).length > 0) {
+      setInviteFieldErrors(inviteErrors);
+      return;
+    }
+    setInviteFieldErrors({});
+    setInviteBusy(true);
     try {
       await apiRequest('/api/v1/organization/members', {
         method: 'POST',
@@ -141,7 +192,9 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast('Member invited and RBAC record logged.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Invite failed', 'error');
+      onToast(friendlyError(err, 'Invite failed'), 'error');
+    } finally {
+      setInviteBusy(false);
     }
   };
 
@@ -154,7 +207,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast('Member permissions updated.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Member update failed', 'error');
+      onToast(friendlyError(err, 'Member update failed'), 'error');
     }
   };
 
@@ -164,7 +217,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
       await onRefresh();
       onToast(`Removed ${name} from organization.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to remove member', 'error');
+      onToast(friendlyError(err, 'Unable to remove member'), 'error');
     }
   };
 
@@ -205,11 +258,11 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
             <input
               id="org-budget"
               type="number"
-              min={1000}
               value={budget}
-              onChange={(e) => setBudget(Number(e.target.value))}
-              className="w-full h-[40px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm font-mono-tech tabular-nums"
+              onChange={(e) => { setBudget(Number(e.target.value)); clearGovFieldError('monthlyBudgetUsd'); }}
+              className={`w-full h-[40px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border text-sm font-mono-tech tabular-nums ${govFieldErrors.monthlyBudgetUsd ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
             />
+            {govFieldErrors.monthlyBudgetUsd && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{govFieldErrors.monthlyBudgetUsd}</p>}
           </div>
           <div>
             <label htmlFor="org-approval" className="block text-xs text-[var(--mw-color-text-secondary)] mb-1">
@@ -218,11 +271,11 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
             <input
               id="org-approval"
               type="number"
-              min={0}
               value={approvalThreshold}
-              onChange={(e) => setApprovalThreshold(Number(e.target.value))}
-              className="w-full h-[40px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm font-mono-tech tabular-nums"
+              onChange={(e) => { setApprovalThreshold(Number(e.target.value)); clearGovFieldError('requireHumanApprovalAboveUsd'); }}
+              className={`w-full h-[40px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border text-sm font-mono-tech tabular-nums ${govFieldErrors.requireHumanApprovalAboveUsd ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
             />
+            {govFieldErrors.requireHumanApprovalAboveUsd && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{govFieldErrors.requireHumanApprovalAboveUsd}</p>}
           </div>
           <div>
             <label htmlFor="org-residency" className="block text-xs text-[var(--mw-color-text-secondary)] mb-1">
@@ -241,8 +294,8 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
               <option value="Global">Global</option>
             </select>
           </div>
-          <MwButton type="submit" variant="secondary" size="sm">
-            Save Governance Policy
+          <MwButton type="submit" variant="secondary" size="sm" disabled={policyBusy}>
+            {policyBusy ? 'Saving…' : 'Save Governance Policy'}
           </MwButton>
 
           {/* Retention Slider */}
@@ -464,7 +517,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
         <div className="px-5 sm:px-6 py-4 border-b border-[var(--mw-color-border-subtle)] flex items-center justify-between gap-3">
           <h3 className="text-base font-semibold text-[var(--mw-color-text-primary)]">Immutable audit trail</h3>
           <span className="text-xs text-[var(--mw-color-text-muted)] tabular-nums">
-            Showing latest {Math.min(15, state.auditLog.length)} of {state.auditLog.length}
+            Showing {Math.min(auditLimit, state.auditLog.length)} of {state.auditLog.length}
           </span>
         </div>
         <div className="overflow-x-auto">
@@ -479,7 +532,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.auditLog.slice(0, 15).map((a) => (
+              {state.auditLog.slice(0, auditLimit).map((a) => (
                 <tr key={a.id}>
                   <td className="py-3 px-6 font-mono-tech text-[var(--mw-color-text-primary)] whitespace-nowrap">{a.action}</td>
                   <td className="py-3 px-4 text-[var(--mw-color-text-secondary)] whitespace-nowrap">{a.actor}</td>
@@ -495,12 +548,19 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
             </tbody>
           </table>
         </div>
+        <MwLoadMore
+          shown={Math.min(auditLimit, state.auditLog.length)}
+          total={state.auditLog.length}
+          step={15}
+          onShowMore={() => setAuditLimit((l) => l + 15)}
+          label="Show older audit rows"
+        />
       </section>
 
       {/* Invite Member Modal */}
       <MwModal
         open={inviteOpen}
-        onClose={() => setInviteOpen(false)}
+        onClose={() => { setInviteOpen(false); setInviteFieldErrors({}); }}
         title="Invite organization member"
         description="Assign least-privilege RBAC role and maximum autonomous spend sign-off threshold."
         maxWidthClass="max-w-lg"
@@ -512,22 +572,25 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
               id="inv-name"
               required
               value={inviteName}
-              onChange={(e) => setInviteName(e.target.value)}
+              onChange={(e) => { setInviteName(e.target.value); clearInviteFieldError('name'); }}
               placeholder="e.g. Samuel Okello"
-              className="w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm"
+              className={`w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border text-sm ${inviteFieldErrors.name ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
             />
+            {inviteFieldErrors.name && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{inviteFieldErrors.name}</p>}
           </div>
           <div>
             <label htmlFor="inv-email" className="block text-xs text-[var(--mw-color-text-secondary)] mb-1">Work email</label>
             <input
               id="inv-email"
-              type="email"
+              type="text"
+              inputMode="email"
               required
               value={inviteEmail}
-              onChange={(e) => setInviteEmail(e.target.value)}
+              onChange={(e) => { setInviteEmail(e.target.value); clearInviteFieldError('email'); }}
               placeholder="samuel@company.example"
-              className="w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-sm"
+              className={`w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border text-sm ${inviteFieldErrors.email ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
             />
+            {inviteFieldErrors.email && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{inviteFieldErrors.email}</p>}
           </div>
           <div className="grid sm:grid-cols-2 gap-3">
             <div>
@@ -549,9 +612,10 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
                 id="inv-dept"
                 required
                 value={inviteDept}
-                onChange={(e) => setInviteDept(e.target.value)}
-                className="w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-xs"
+                onChange={(e) => { setInviteDept(e.target.value); clearInviteFieldError('department'); }}
+                className={`w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border text-xs ${inviteFieldErrors.department ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
               />
+              {inviteFieldErrors.department && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{inviteFieldErrors.department}</p>}
             </div>
           </div>
           <div>
@@ -561,16 +625,17 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
             <input
               id="inv-limit"
               type="number"
-              min={0}
-              max={500000}
               value={inviteLimit}
-              onChange={(e) => setInviteLimit(Number(e.target.value))}
-              className="w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] text-xs font-mono-tech tabular-nums"
+              onChange={(e) => { setInviteLimit(Number(e.target.value)); clearInviteFieldError('approvalLimitUsd'); }}
+              className={`w-full h-[38px] px-3 rounded-[8px] bg-[var(--mw-color-background-inset)] border text-xs font-mono-tech tabular-nums ${inviteFieldErrors.approvalLimitUsd ? 'border-[var(--mw-color-danger)]' : 'border-[var(--mw-color-border-subtle)]'}`}
             />
+            {inviteFieldErrors.approvalLimitUsd && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{inviteFieldErrors.approvalLimitUsd}</p>}
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <MwButton type="button" variant="ghost" onClick={() => setInviteOpen(false)}>Cancel</MwButton>
-            <MwButton type="submit" variant="primary">Send Invite</MwButton>
+            <MwButton type="button" variant="ghost" onClick={() => setInviteOpen(false)} disabled={inviteBusy}>Cancel</MwButton>
+            <MwButton type="submit" variant="primary" disabled={inviteBusy}>
+              {inviteBusy ? 'Inviting…' : 'Send Invite'}
+            </MwButton>
           </div>
         </form>
       </MwModal>

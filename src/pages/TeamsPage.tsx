@@ -3,6 +3,7 @@ import { ArrowRight, Check, Save, Trash2, Users } from 'lucide-react';
 import type { MarketplaceState } from '../domain/types';
 import { simulateMultiAgentCost } from '../domain/engine';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { MwSpecializationMark } from '../components/mw/MwMarks';
 import {
   MwButton,
@@ -78,7 +79,7 @@ export const TeamsPage: React.FC<TeamsPageProps> = ({
       setObjective('');
       onToast('Saved reusable multi-agent team preset.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to save team preset', 'error');
+      onToast(friendlyError(err, 'Unable to save team preset'), 'error');
     } finally {
       setSaving(false);
     }
@@ -90,7 +91,7 @@ export const TeamsPage: React.FC<TeamsPageProps> = ({
       await onRefresh();
       onToast('Team preset removed.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Delete failed', 'error');
+      onToast(friendlyError(err, 'Delete failed'), 'error');
     }
   };
 

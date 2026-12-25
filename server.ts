@@ -2430,6 +2430,78 @@ app.get('/api/v1/operations/jobs', async (req, res) => {
   }
 });
 
+// ---------- Server-side rendering for public marketing pages ----------
+// SEO/AEO crawlers receive fully rendered HTML for the public landing routes;
+// every other user agent (and every other route) keeps the unchanged SPA shell.
+const SSR_ROUTES = ['/', '/pricing'];
+
+const CRAWLER_UA =
+  /(bot|crawler|spider|archiver)|googlebot|bingbot|bingpreview|baiduspider|duckduckbot|yandex|twitterbot|facebookexternalhit|facebot|facebookbot|linkedinbot|slackbot|applebot|whatsapp|telegrambot|discordbot|viber|skypeuripreview|ia_archiver|petalbot|ahrefs|semrush|mj12bot|seznambot|sogou|exabot|rogerbot|dotbot|outbrain|addthis|flipboard|tumblr|pinterestbot|redditbot|quora|gptbot|claudebot|claude-web|anthropic-ai|chatgpt-user|perplexitybot|google-extended|amazonbot|bytespider|youbot|meta-externalagent|cohere-ai|omgili/i;
+
+function isCrawlerUserAgent(req: Request): boolean {
+  const ua = req.headers['user-agent'] || '';
+  return CRAWLER_UA.test(ua);
+}
+
+function ssrShellFile(): string | null {
+  const distShell = path.resolve(process.cwd(), 'dist', 'index.html');
+  if (fs.existsSync(distShell)) return distShell;
+  const rootShell = path.resolve(process.cwd(), 'index.html');
+  if (fs.existsSync(rootShell)) return rootShell;
+  return null;
+}
+
+async function renderLandingPage(): Promise<string | null> {
+  try {
+    const { renderToString } = await import('react-dom/server');
+    const { createElement } = await import('react');
+    const { LandingPage } = await import('./src/pages/LandingPage');
+    const { getGlobalMarketplace, listTenantStates } = await import('./src/server/store');
+    const { buildPublicMetrics } = await import('./src/server/authRoutes');
+    const global = getGlobalMarketplace();
+    const states = listTenantStates();
+    const categories = global?.categories || states[0]?.state.categories || [];
+    const html = renderToString(
+      createElement(LandingPage, {
+        metrics: buildPublicMetrics(),
+        categories,
+        onEnterApp: () => {},
+      })
+    );
+    return html;
+  } catch (err) {
+    console.error('[ssr] landing render failed:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+function wrapSsrShell(shell: string, rendered: string): string {
+  const injected = `<div id="root">${rendered}</div>`;
+  const withWhitespace = /<div id="root">\s*<\/div>/;
+  if (withWhitespace.test(shell)) return shell.replace(withWhitespace, () => injected);
+  const marker = '<div id="root"></div>';
+  if (shell.includes(marker)) return shell.replace(marker, injected);
+  return shell;
+}
+
+for (const route of SSR_ROUTES) {
+  app.get(route, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (!isCrawlerUserAgent(req)) return next();
+      const shellFile = ssrShellFile();
+      if (!shellFile) return next();
+      const rendered = await renderLandingPage();
+      if (rendered === null) return next();
+      const shell = fs.readFileSync(shellFile, 'utf8');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(wrapSsrShell(shell, rendered));
+    } catch (err) {
+      console.error('[ssr] route failed:', err instanceof Error ? err.message : String(err));
+      next();
+    }
+  });
+}
+
 // ---------- Frontend Hosting (Vite dev middleware OR dist static) ----------
 async function startServer() {
   // 1) Hydrate persistent infrastructure before accepting traffic.

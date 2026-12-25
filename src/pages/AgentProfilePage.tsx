@@ -15,6 +15,7 @@ import { calculateFeeBreakdown, computeTrustScore, evaluatePaymentEligibility } 
 import { MwSpecializationMark } from '../components/mw/MwMarks';
 import { MwButton, MwEmptyState, MwModal, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 
 interface AgentProfilePageProps {
   agentId: string;
@@ -95,7 +96,7 @@ export const AgentProfilePage: React.FC<AgentProfilePageProps> = ({
       onToast(`Quotation submitted from ${agent.name}`);
       onNavigate(`/app/tasks/${selectedTaskId}`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to submit proposal', 'error');
+      onToast(friendlyError(err, 'Unable to submit proposal'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -114,7 +115,7 @@ export const AgentProfilePage: React.FC<AgentProfilePageProps> = ({
       await onRefresh();
       onToast(`Heartbeat probe: ${ping.status} (${ping.latencyMs}ms).`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Ping failed', 'error');
+      onToast(friendlyError(err, 'Ping failed'), 'error');
     } finally {
       setPinging(false);
     }
@@ -148,7 +149,7 @@ export const AgentProfilePage: React.FC<AgentProfilePageProps> = ({
       await onRefresh();
       onToast(`Eval complete for ${skill}: ${res.run.passRate}% (${res.run.newStatus}).`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Eval failed', 'error');
+      onToast(friendlyError(err, 'Eval failed'), 'error');
     } finally {
       setRunningSkill(null);
     }
@@ -207,7 +208,7 @@ export const AgentProfilePage: React.FC<AgentProfilePageProps> = ({
       setCapEvidence('');
       onToast('Added claimed capability (run an eval to verify).');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to add capability', 'error');
+      onToast(friendlyError(err, 'Unable to add capability'), 'error');
     }
   };
 

@@ -151,6 +151,42 @@ function readJsonFile<T>(filePath: string): T | null {
   }
 }
 
+/** Shallow record merge that keeps the default value when the parsed side is null. */
+function mergeRecordDefaults<T extends object>(defaults: T, parsed: Partial<T> | null | undefined): T {
+  const out = { ...defaults } as Record<string, unknown>;
+  if (!parsed || typeof parsed !== 'object') return { ...defaults };
+  for (const [key, value] of Object.entries(parsed)) {
+    if (value === null || value === undefined) continue;
+    out[key] = value;
+  }
+  return out as unknown as T;
+}
+
+/** Merge Paystack plan-code records without letting null wipe default codes or fields. */
+function mergePlanCodeRecords(
+  defaults: Record<string, { code: string; currency: string; mode: 'live' | 'test'; createdAt: string }>,
+  parsed: unknown
+): Record<string, { code: string; currency: string; mode: 'live' | 'test'; createdAt: string }> {
+  const out: Record<string, { code: string; currency: string; mode: 'live' | 'test'; createdAt: string }> = { ...defaults };
+  if (!parsed || typeof parsed !== 'object') return out;
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (value === null || value === undefined) continue;
+    const entry = (defaults[key as string] || {}) as Record<string, unknown>;
+    const mergedEntry: Record<string, unknown> = { ...entry };
+    if (value && typeof value === 'object') {
+      for (const [field, fieldValue] of Object.entries(value as Record<string, unknown>)) {
+        if (fieldValue === null || fieldValue === undefined) continue;
+        mergedEntry[field] = fieldValue;
+      }
+    } else {
+      out[key as string] = value as { code: string; currency: string; mode: 'live' | 'test'; createdAt: string };
+      continue;
+    }
+    out[key as string] = mergedEntry as { code: string; currency: string; mode: 'live' | 'test'; createdAt: string };
+  }
+  return out;
+}
+
 /** Back-fill any missing collections/settings from the seed defaults. */
 export function mergeStateDefaults(defaults: MarketplaceState, parsed: Partial<MarketplaceState>): MarketplaceState {
   const webhooks = Array.isArray(parsed.webhooks)
@@ -168,6 +204,15 @@ export function mergeStateDefaults(defaults: MarketplaceState, parsed: Partial<M
     organization: {
       ...defaults.organization,
       ...(parsed.organization || {}),
+      // Null nested fields must not bypass the collection guards: fall back to
+      // the seed defaults so later .members.map/find cannot crash on null.
+      members: Array.isArray(parsed.organization?.members) ? parsed.organization.members : defaults.organization.members,
+      approvedProtocols: Array.isArray(parsed.organization?.approvedProtocols)
+        ? parsed.organization.approvedProtocols
+        : defaults.organization.approvedProtocols,
+      approvedAgentIds: Array.isArray(parsed.organization?.approvedAgentIds)
+        ? parsed.organization.approvedAgentIds
+        : defaults.organization.approvedAgentIds,
     },
     bookmarkedAgentIds: Array.isArray(parsed.bookmarkedAgentIds)
       ? parsed.bookmarkedAgentIds
@@ -184,7 +229,7 @@ export function mergeStateDefaults(defaults: MarketplaceState, parsed: Partial<M
       ? parsed.webhookDeliveries
       : defaults.webhookDeliveries,
     spendAlerts: Array.isArray(parsed.spendAlerts) ? parsed.spendAlerts : defaults.spendAlerts,
-    notificationPrefs: { ...defaults.notificationPrefs, ...(parsed.notificationPrefs || {}) },
+    notificationPrefs: mergeRecordDefaults(defaults.notificationPrefs, parsed.notificationPrefs),
     workspaceChecklist: parsed.workspaceChecklist || defaults.workspaceChecklist,
     workspaceMessages: Array.isArray(parsed.workspaceMessages) ? parsed.workspaceMessages : defaults.workspaceMessages,
     taskTemplates: Array.isArray(parsed.taskTemplates) ? parsed.taskTemplates : defaults.taskTemplates,
@@ -201,10 +246,7 @@ export function mergeStateDefaults(defaults: MarketplaceState, parsed: Partial<M
     billing: {
       ...defaults.billing,
       ...(parsed.billing || {}),
-      paystackPlanCodes: {
-        ...defaults.billing.paystackPlanCodes,
-        ...(parsed.billing?.paystackPlanCodes || {}),
-      },
+      paystackPlanCodes: mergePlanCodeRecords(defaults.billing.paystackPlanCodes, parsed.billing?.paystackPlanCodes),
     },
     webhooks,
     evaluators: Array.isArray(parsed.evaluators) ? parsed.evaluators : defaults.evaluators,
@@ -604,7 +646,12 @@ export async function initStore(): Promise<void> {
           if (!fileTenantId) continue;
           const parsed = readJsonFile<Partial<MarketplaceState>>(path.join(DATA_DIR, file));
           if (!parsed) {
-            console.warn(`[store] tenant partition ${file} is unreadable or corrupt; skipped. Rename it to .corrupt to preserve evidence before the next save overwrites it.`);
+            console.warn(`[store] tenant partition ${file} is unreadable or corrupt; skipped. Quarantining it as .corrupt so the next save cannot overwrite the evidence.`);
+            try {
+              fs.renameSync(path.join(DATA_DIR, file), `${path.join(DATA_DIR, file)}.corrupt-${Date.now()}`);
+            } catch {
+              /* best-effort quarantine */
+            }
             continue;
           }
           // Legacy sanitized partitions carry the real tenant id inside the
@@ -685,7 +732,10 @@ function adoptLegacyPartition(tenantId: string): MarketplaceState | null {
   const legacyFile = legacyTenantFilePath(tenantId);
   if (!fs.existsSync(legacyFile)) return null;
   const parsed = readJsonFile<Partial<MarketplaceState>>(legacyFile);
-  if (!parsed) return null;
+  if (!parsed) {
+    console.error(`[store] legacy partition ${legacyFile} is unreadable or corrupt; tenant ${tenantId} stays absent instead of silently resetting to seed.`);
+    return null;
+  }
   if (!globalData) return null;
   // The legacy file must actually belong to this tenant: its stored
   // organization.id is the real tenant id the sanitized name was derived from.
@@ -711,7 +761,10 @@ function adoptDiskPartition(tenantId: string): MarketplaceState | null {
   const file = findPartitionFileFor(tenantId);
   if (!file) return null;
   const parsed = readJsonFile<Partial<MarketplaceState>>(file);
-  if (!parsed) return null;
+  if (!parsed) {
+    console.error(`[store] partition ${file} is unreadable or corrupt; tenant ${tenantId} stays absent instead of silently resetting to seed.`);
+    return null;
+  }
   if (!globalData) return null;
   const contentId = typeof parsed.organization?.id === 'string' ? parsed.organization.id : null;
   if (contentId && contentId !== tenantId) return null;

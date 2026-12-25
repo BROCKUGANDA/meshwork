@@ -367,7 +367,11 @@ export function verifyPaystackWebhookSignature(params: {
   if (secretKey && !signingSecrets.includes(secretKey)) signingSecrets.push(secretKey);
 
   if (params.paystackSignature) {
-    const tolerance = params.toleranceSeconds ?? 300;
+    // Bounded, configurable tolerance: PAYSTACK_WEBHOOK_TOLERANCE_SECONDS clamps
+    // into [60, 86400] so a misconfigured env cannot widen or kill the window.
+    const toleranceRaw = params.toleranceSeconds ?? Number(process.env.PAYSTACK_WEBHOOK_TOLERANCE_SECONDS ?? 300);
+    const tolerance =
+      Number.isFinite(toleranceRaw) && toleranceRaw > 0 ? Math.min(Math.max(toleranceRaw, 60), 86_400) : 300;
     const now = params.nowSeconds ?? Math.floor(Date.now() / 1000);
     let t: number | null = null;
     const entries: Array<{ kid: string; hex: string }> = [];

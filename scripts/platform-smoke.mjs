@@ -25,6 +25,7 @@ const stamp = Date.now().toString(36).toUpperCase();
 
 let passed = 0;
 let sessionCookie = '';
+let csrfToken = '';
 const failures = [];
 const check = (cond, label, detail = '') => {
   if (cond) {
@@ -93,11 +94,13 @@ await new Promise((resolve) => mockPaystack.listen(MOCK_PORT, '127.0.0.1', resol
 
 async function api(path, { method = 'GET', body, headers = {}, rawBody } = {}) {
   const useCookie = sessionCookie && !headers['X-API-Key'] && !headers['x-api-key'] && !headers['X-Test-No-Cookie'];
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase());
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers: {
       ...(body !== undefined && !headers['Content-Type'] ? { 'Content-Type': 'application/json' } : {}),
-      ...(useCookie ? { Cookie: sessionCookie } : {}),
+      ...(useCookie ? { Cookie: csrfToken ? `${sessionCookie}; csrf_token=${csrfToken}` : sessionCookie } : {}),
+      ...(mutating && useCookie && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
       ...headers,
     },
     body: rawBody !== undefined ? rawBody : body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
@@ -106,6 +109,8 @@ async function api(path, { method = 'GET', body, headers = {}, rawBody } = {}) {
   for (const raw of setCookies) {
     const m = raw.match(/mw_session=([^;]+)/);
     if (m && m[1]) sessionCookie = `mw_session=${m[1]}`;
+    const c = raw.match(/csrf_token=([^;]+)/);
+    if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
   }
   const buffer = Buffer.from(await res.arrayBuffer());
   let parsed = null;
@@ -191,7 +196,7 @@ await step('MinIO object storage: multipart deliverable upload, SHA-256 evidence
   form.append('submittedBy', 'Smoke Operator');
   const res = await fetch(`${BASE}/api/v1/workspaces/${wsForUpload.id}/artifacts`, {
     method: 'POST',
-    headers: { Cookie: sessionCookie },
+    headers: { Cookie: csrfToken ? `${sessionCookie}; csrf_token=${csrfToken}` : sessionCookie, ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) },
     body: form,
   });
   const body = await res.json().catch(() => ({}));

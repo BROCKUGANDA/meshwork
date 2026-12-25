@@ -9,7 +9,7 @@
 
 import crypto from 'crypto';
 import type { AgentProfile, EmailOutboxItem, MarketplaceState } from '../domain/types';
-import { BILLING_PLANS, emailQuota, planByName, trialActive } from '../domain/billing';
+import { BILLING_PLANS, emailQuota, maybeResetCycleMeters, planByName, trialActive } from '../domain/billing';
 
 const BRAND = {
   canvas: '#1D191A',
@@ -59,14 +59,43 @@ export function getFromAddress(): string {
  * can be validated without changing seeded demo members. Real addresses are
  * never rewritten. Leave unset in production.
  */
+export function isValidEmailAddress(raw: unknown): boolean {
+  const email = typeof raw === 'string' ? raw.trim() : '';
+  if (!email || email.length > 254 || email.includes(' ')) return false;
+  const at = email.indexOf('@');
+  if (at <= 0 || at !== email.lastIndexOf('@')) return false;
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  if (!local || local.length > 64) return false;
+  if (/^\.|\.$|\.\./.test(local)) return false;
+  if (!/^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+$/.test(local)) return false;
+  const labels = domain.split('.');
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!label || label.length > 63) return false;
+    if (!/^[A-Za-z0-9-]+$/.test(label)) return false;
+    if (label.startsWith('-') || label.endsWith('-')) return false;
+  }
+  const tld = labels[labels.length - 1];
+  if (!/^[A-Za-z]{2,}$/.test(tld)) return false;
+  return true;
+}
+
 export function getEmailRedirect(): string | null {
   const raw = (process.env.EMAIL_REDIRECT_TO || '').trim();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw) ? raw : null;
+  return isValidEmailAddress(raw) ? raw : null;
 }
+
+const RESERVED_DEMO_DOMAINS = ['example.com', 'example.org', 'example.net', 'localhost'];
 
 function isUndeliverableDemoRecipient(email: string): boolean {
   const domain = email.split('@')[1]?.toLowerCase() || '';
-  return domain === 'example.com' || domain.endsWith('.example') || domain.endsWith('.invalid') || domain.endsWith('.test') || domain === 'localhost';
+  if (!domain) return false;
+  if (RESERVED_DEMO_DOMAINS.includes(domain)) return true;
+  if (domain === 'example' || domain.endsWith('.example')) return true;
+  if (domain === 'invalid' || domain.endsWith('.invalid')) return true;
+  if (domain === 'test' || domain.endsWith('.test')) return true;
+  return RESERVED_DEMO_DOMAINS.some((reserved) => domain.endsWith(`.${reserved}`));
 }
 
 export function resolveDeliveryRecipients(recipients: string[]): { delivery: string[]; redirected: boolean } {
@@ -81,6 +110,14 @@ export function resolveDeliveryRecipients(recipients: string[]): { delivery: str
     return email;
   });
   return { delivery: Array.from(new Set(mapped)), redirected };
+}
+
+/** True when the sender address sits on a reserved demo/placeholder domain that Resend cannot verify. */
+function isPlaceholderSenderAddress(from: string): boolean {
+  const match = /<([^<>]+)>/.exec(from) || [null, from];
+  const address = (match[1] || '').trim();
+  if (!isValidEmailAddress(address)) return true;
+  return isUndeliverableDemoRecipient(address);
 }
 
 export function getEmailProviderStatus() {
@@ -112,7 +149,7 @@ export function recipientsFor(
   const emails = new Set<string>();
   const push = (value?: string | null) => {
     const trimmed = (value || '').trim();
-    if (trimmed && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) emails.add(trimmed);
+    if (trimmed && isValidEmailAddress(trimmed)) emails.add(trimmed);
   };
   if (kind === 'operator') {
     push(agent?.operatorEmail);
@@ -933,10 +970,23 @@ const EVENT_TEMPLATES: Record<string, TemplateConfig> = {
     ctaLabel: 'Open email outbox',
     ctaPath: '/app/activity?tab=emails',
   },
+  'auth.password_reset': {
+    template: 'auth-password-reset',
+    category: 'security',
+    subject: 'Reset your MESHWORK password',
+    eyebrow: 'Account security',
+    heading: 'Password reset requested',
+    intro: 'A password reset was requested for {{email}}. The link expires in 30 minutes and can be used once.',
+    accent: 'warning',
+    ctaLabel: 'Reset your password',
+    ctaPath: '/reset-password?token={{token}}',
+  },
 };
 
 function getTemplateConfig(eventType: string): TemplateConfig {
-  const found = EVENT_TEMPLATES[eventType];
+  // Own-property only: prototype keys such as "constructor" must not resolve to
+  // an inherited truthy template config.
+  const found = Object.prototype.hasOwnProperty.call(EVENT_TEMPLATES, eventType) ? EVENT_TEMPLATES[eventType] : undefined;
   if (found) return found;
   return {
     template: eventType.replace(/[^a-z0-9]+/gi, '-').toLowerCase(),
@@ -974,11 +1024,37 @@ export function listEmailTemplates(): Array<{
     ]);
 }
 
+/** Render numbers without float artifacts (0.30000000000000004 -> 0.3). */
+function formatEmailNumber(value: number): string {
+  if (!Number.isFinite(value)) return String(value);
+  const rounded = Math.round(value * 1e6) / 1e6;
+  if (Math.abs(rounded) >= 1e15) return rounded.toExponential(6);
+  return rounded.toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+/** Normalize an app CTA path: force a leading slash and drop "." / ".." traversal segments. */
+function safeCtaPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const segments: string[] = [];
+  for (const part of trimmed.split('/')) {
+    const seg = part.trim();
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      segments.pop();
+      continue;
+    }
+    segments.push(seg);
+  }
+  return `/${segments.join('/')}`;
+}
+
 function interpolate(template: string, data: Record<string, unknown>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => {
     const value = data[key];
-    if (value === undefined || value === null || value === '') return '—';
-    if (typeof value === 'number') return value.toLocaleString('en-US');
+    if (value === undefined || value === null) return '—';
+    if (value === '') return '';
+    if (typeof value === 'number') return formatEmailNumber(value);
     return String(value);
   });
 }
@@ -1019,9 +1095,9 @@ export function renderThemedEmail(input: RenderEmailInput): {
   const details = (input.details || []).filter((d) => d.value !== undefined && d.value !== null && String(d.value).length > 0);
   const ctaLabel = input.ctaLabel || cfg.ctaLabel;
   const ctaPathTemplate = input.ctaPath || cfg.ctaPath;
-  const ctaUrl = ctaPathTemplate
-    ? `${getAppUrl()}${interpolate(ctaPathTemplate, data).startsWith('/') ? '' : '/'}${interpolate(ctaPathTemplate, data)}`
-    : undefined;
+  // Interpolate once and sanitize path traversal segments instead of double-invoking.
+  const ctaPathResolved = ctaPathTemplate ? safeCtaPath(interpolate(ctaPathTemplate, data)) : undefined;
+  const ctaUrl = ctaPathResolved ? `${getAppUrl()}${ctaPathResolved}` : undefined;
   const appUrl = getAppUrl();
 
   const detailsHtml = details.length
@@ -1132,7 +1208,8 @@ ${details
 }
 
 function templatePrefKey(eventType: string): keyof MarketplaceState['notificationPrefs'] | undefined {
-  return EVENT_TEMPLATES[eventType]?.prefKey;
+  const cfg = Object.prototype.hasOwnProperty.call(EVENT_TEMPLATES, eventType) ? EVENT_TEMPLATES[eventType] : undefined;
+  return cfg?.prefKey;
 }
 
 export interface DispatchEmailInput extends RenderEmailInput {
@@ -1157,6 +1234,13 @@ async function sendWithResend(params: {
       status: 'simulated',
       provider: 'outbox',
       error: 'Email delivery is in sandbox mode — this message was rendered to the outbox only and was not sent.',
+    };
+  }
+  if (isPlaceholderSenderAddress(params.from)) {
+    return {
+      status: 'failed',
+      provider: 'resend',
+      error: 'Sender address is an unverified placeholder domain; configure RESEND_FROM_EMAIL before live sends.',
     };
   }
 
@@ -1225,6 +1309,7 @@ function currentPlanFor(state: MarketplaceState) {
 
 /** True when this email may be dispatched: over-quota non-critical sends are blocked. */
 export function emailQuotaAvailable(state: MarketplaceState, category: EmailOutboxItem['category']): boolean {
+  maybeResetCycleMeters(state);
   if (LIFECYCLE_CRITICAL_EMAIL_CATEGORIES.includes(category)) return true;
   const plan = currentPlanFor(state);
   if (!plan) return true;
@@ -1237,15 +1322,55 @@ export function meterEmailSent(state: MarketplaceState): void {
   state.billing.emailsSentThisCycle += 1;
 }
 
+const EMAIL_OUTBOX_CAP = 400;
+
+/** Keep the outbox bounded while retaining sent/simulated evidence: evict the
+ * oldest non-sent records first and only evict sent evidence once nothing else remains. */
+function trimEmailOutbox(state: MarketplaceState): void {
+  const outbox = state.emailOutbox;
+  if (outbox.length <= EMAIL_OUTBOX_CAP) return;
+  for (let i = outbox.length - 1; i >= 0 && outbox.length > EMAIL_OUTBOX_CAP; i -= 1) {
+    const entry = outbox[i];
+    if (entry.status !== 'sent' && entry.status !== 'simulated') outbox.splice(i, 1);
+  }
+  if (outbox.length > EMAIL_OUTBOX_CAP) state.emailOutbox = outbox.slice(0, EMAIL_OUTBOX_CAP);
+}
+
+/**
+ * Stable default idempotency key derived from the logical event content so a
+ * redelivery/replay of the same event dedupes instead of minting a fresh
+ * random key that can never match. Callers that pass their own key win.
+ */
+function stableDispatchIdempotencyKey(input: DispatchEmailInput): string {
+  const content = JSON.stringify({
+    to: input.to,
+    data: input.data ?? null,
+    details: input.details ?? null,
+    ctaPath: input.ctaPath ?? null,
+    ctaLabel: input.ctaLabel ?? null,
+    accentOverride: input.accentOverride ?? null,
+    from: input.from ?? null,
+  });
+  const hash = crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
+  return `${input.eventType}:${input.resourceId || 'event'}:${hash}`;
+}
+
+/** Stable retry key for outbox records that somehow lost their stored key. */
+function retryFallbackIdempotencyKey(item: EmailOutboxItem): string {
+  const content = JSON.stringify([item.subject, item.html, item.text, item.to, item.eventType]);
+  const hash = crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
+  return `${item.eventType}:${item.resourceId || 'event'}:${hash}`;
+}
+
 export async function dispatchEmail(state: MarketplaceState, input: DispatchEmailInput): Promise<EmailOutboxItem> {
   const cleanRecipients = Array.from(
-    new Set(input.to.map((e) => e.trim()).filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)))
+    new Set(input.to.map((e) => e.trim()).filter((e) => isValidEmailAddress(e)))
   );
-  const idempotencyKey =
-    input.idempotencyKey ||
-    `${input.eventType}:${input.resourceId || 'event'}:${crypto.randomBytes(4).toString('hex')}`;
+  const idempotencyKey = input.idempotencyKey || stableDispatchIdempotencyKey(input);
 
   const rendered = renderThemedEmail(input);
+  const prefKey = templatePrefKey(input.eventType);
+  const preferenceDisabled = Boolean(prefKey && state.notificationPrefs[prefKey] === false);
   // Dedupe only fires for the same logical event: same key AND same event type,
   // resource and rendered subject. Millisecond-granular caller keys
   // (org:policy:${Date.now()}) must never swallow a distinct same-millisecond event.
@@ -1259,9 +1384,17 @@ export async function dispatchEmail(state: MarketplaceState, input: DispatchEmai
   if (existing && (existing.status === 'sent' || existing.status === 'simulated')) {
     return existing;
   }
+  // R21: a repeat whose skip reason still holds must not pile another skipped
+  // record on every dispatch; once the reason clears, the old skipped record
+  // stays as evidence and this dispatch proceeds.
+  if (
+    existing &&
+    existing.status === 'skipped' &&
+    (preferenceDisabled || cleanRecipients.length === 0 || !emailQuotaAvailable(state, rendered.category))
+  ) {
+    return existing;
+  }
   const from = input.from || getFromAddress();
-  const prefKey = templatePrefKey(input.eventType);
-  const preferenceDisabled = Boolean(prefKey && state.notificationPrefs[prefKey] === false);
   const now = new Date().toISOString();
   const { delivery: deliveryRecipients, redirected } = resolveDeliveryRecipients(cleanRecipients);
 
@@ -1315,9 +1448,7 @@ export async function dispatchEmail(state: MarketplaceState, input: DispatchEmai
   }
 
   state.emailOutbox.unshift(base);
-  if (state.emailOutbox.length > 400) {
-    state.emailOutbox = state.emailOutbox.slice(0, 400);
-  }
+  trimEmailOutbox(state);
   return base;
 }
 
@@ -1328,7 +1459,18 @@ export async function retryOutboxEmail(state: MarketplaceState, id: string): Pro
   const item = state.emailOutbox.find((m) => m.id === id);
   if (!item) return null;
   if (item.status === 'sent') return item;
-  if (item.to.length === 0) return item;
+  // R14: resolve from the original recipients (intendedTo when a sandbox
+  // redirect replaced item.to) so the real recipients are never lost.
+  const originalRecipients = item.intendedTo && item.intendedTo.length > 0 ? item.intendedTo : item.to;
+  if (originalRecipients.length === 0) return item;
+
+  // R13: re-check notification prefs on retry; a pref-disabled category stays skipped.
+  const prefKey = templatePrefKey(item.eventType);
+  if (prefKey && state.notificationPrefs[prefKey] === false) {
+    item.status = 'skipped';
+    item.error = 'This email category is disabled in organization notification preferences.';
+    return item;
+  }
 
   const now = new Date().toISOString();
   if (!emailQuotaAvailable(state, item.category)) {
@@ -1336,19 +1478,27 @@ export async function retryOutboxEmail(state: MarketplaceState, id: string): Pro
     item.error = 'Email quota exceeded for this cycle. Free up the queue or upgrade your plan to send more platform emails.';
     return item;
   }
-  const { delivery: deliveryRecipients, redirected } = resolveDeliveryRecipients(item.to);
+  const { delivery: deliveryRecipients, redirected } = resolveDeliveryRecipients(originalRecipients);
+  const validDelivery = deliveryRecipients.filter((e) => isValidEmailAddress(e));
+  if (validDelivery.length === 0) {
+    item.status = 'skipped';
+    item.error = 'No valid recipient email address on file.';
+    return item;
+  }
   const result = await sendWithResend({
     from: item.from || getFromAddress(),
-    to: deliveryRecipients,
+    to: validDelivery,
     subject: item.subject,
     html: item.html,
     text: item.text,
-    idempotencyKey: `${item.idempotencyKey}:retry:${Date.now()}`,
+    // R12: reuse the original provider Idempotency-Key so a retry after an
+    // accepted-but-lost response dedupes at the provider instead of double-firing.
+    idempotencyKey: item.idempotencyKey || retryFallbackIdempotencyKey(item),
     eventType: item.eventType,
   });
-  if (redirected) {
-    item.intendedTo = item.intendedTo || item.to;
-    item.to = deliveryRecipients;
+  if (redirected || item.intendedTo) {
+    item.intendedTo = originalRecipients;
+    item.to = originalRecipients;
   }
   item.status = result.status;
   item.provider = result.provider;
@@ -1360,6 +1510,46 @@ export async function retryOutboxEmail(state: MarketplaceState, id: string): Pro
     meterEmailSent(state);
   }
   return item;
+}
+
+/** Strict base64 decode: rejects garbage the lenient decoder would silently skip.
+ * Standard base64 plus base64url alphabet are accepted; anything else fails closed. */
+function strictBase64Decode(raw: string): Buffer | null {
+  let s = raw.trim();
+  if (!s || s.length % 4 === 1) return null;
+  const urlSafe = s.includes('-') || s.includes('_');
+  if (urlSafe) s = s.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
+  let decoded: Buffer;
+  try {
+    decoded = Buffer.from(s, 'base64');
+  } catch {
+    return null;
+  }
+  const canonical = decoded.toString('base64');
+  const unpadded = (x: string): string => x.replace(/=+$/, '');
+  if (canonical !== s && unpadded(canonical) !== unpadded(s)) return null;
+  return decoded;
+}
+
+/** Bounded svix-id dedupe store: same message redelivered inside the window is a replay. */
+const seenResendWebhookIds = new Map<string, number>();
+const RESEND_WEBHOOK_DEDUPE_WINDOW_S = 600;
+const RESEND_WEBHOOK_NONCE_CAP = 2000;
+
+export function claimResendWebhookMessageId(id: string, nowSeconds?: number): boolean {
+  const now = nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (seenResendWebhookIds.size > RESEND_WEBHOOK_NONCE_CAP) {
+    const oldest = seenResendWebhookIds.keys().next().value as string | undefined;
+    if (oldest !== undefined) seenResendWebhookIds.delete(oldest);
+  }
+  const seenAt = seenResendWebhookIds.get(id);
+  if (seenAt !== undefined && now - seenAt <= RESEND_WEBHOOK_DEDUPE_WINDOW_S) return false;
+  seenResendWebhookIds.set(id, now);
+  for (const [key, ts] of Array.from(seenResendWebhookIds.entries())) {
+    if (now - ts > RESEND_WEBHOOK_DEDUPE_WINDOW_S * 2) seenResendWebhookIds.delete(key);
+  }
+  return true;
 }
 
 /**
@@ -1383,7 +1573,10 @@ export function verifyResendWebhookSignature(params: {
   const ts = Number(timestamp);
   if (!Number.isFinite(ts) || Math.abs(now - ts) > tolerance) return false;
 
-  const secretBytes = Buffer.from(secret.startsWith('whsec_') ? secret.slice(6) : secret, 'base64');
+  const secretB64 = secret.startsWith('whsec_') ? secret.slice(6) : null;
+  if (secretB64 === null) return false;
+  const secretBytes = strictBase64Decode(secretB64.trim());
+  if (!secretBytes || secretBytes.length === 0) return false;
   const payload = Buffer.concat([
     Buffer.from(`${id}.${timestamp}.`),
     Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody),

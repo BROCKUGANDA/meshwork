@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -13,6 +13,7 @@ import { forecastMonthlyBurn, summarizeEconomicValue } from '../domain/engine';
 import { MwSpecializationMark } from '../components/mw/MwMarks';
 import { MwButton, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
 import { downloadExportFile } from '../lib/download';
+import { MwLoadMore } from '../components/mw/MwLoadMore';
 
 interface OverviewPageProps {
   state: MarketplaceState;
@@ -20,6 +21,8 @@ interface OverviewPageProps {
 }
 
 export const OverviewPage: React.FC<OverviewPageProps> = ({ state, onNavigate }) => {
+  const [agentLimit, setAgentLimit] = useState(5);
+  const [contractLimit, setContractLimit] = useState(6);
   const value = summarizeEconomicValue(state.tasks, state.contracts);
   const burn = forecastMonthlyBurn({
     monthlyBudgetUsd: state.organization.monthlyBudgetUsd,
@@ -273,7 +276,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ state, onNavigate })
           </div>
 
           <div className="divide-y divide-[var(--mw-color-border-subtle)]">
-            {(bookmarkedAgents.length > 0 ? bookmarkedAgents : state.agents).slice(0, 5).map((agent) => (
+            {(bookmarkedAgents.length > 0 ? bookmarkedAgents : state.agents).slice(0, agentLimit).map((agent) => (
               <button
                 key={agent.id}
                 type="button"
@@ -307,6 +310,13 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ state, onNavigate })
               </button>
             ))}
           </div>
+          <MwLoadMore
+            shown={Math.min(agentLimit, (bookmarkedAgents.length > 0 ? bookmarkedAgents : state.agents).length)}
+            total={(bookmarkedAgents.length > 0 ? bookmarkedAgents : state.agents).length}
+            step={5}
+            onShowMore={() => setAgentLimit((l) => l + 5)}
+            label="Show more agents"
+          />
         </section>
       </div>
 
@@ -344,7 +354,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ state, onNavigate })
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.contracts.slice(0, 6).map((c) => (
+              {state.contracts.slice(0, contractLimit).map((c) => (
                 <tr key={c.id} className="hover:bg-[var(--mw-color-background-elevated)]/40">
                   <td className="py-3.5 px-4 sm:px-6 font-mono-tech text-xs text-[var(--mw-color-text-primary)] whitespace-nowrap">
                     {c.id}
@@ -373,6 +383,13 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({ state, onNavigate })
             </tbody>
           </table>
         </div>
+        <MwLoadMore
+          shown={Math.min(contractLimit, state.contracts.length)}
+          total={state.contracts.length}
+          step={6}
+          onShowMore={() => setContractLimit((l) => l + 6)}
+          label="Show older contracts"
+        />
       </section>
     </div>
   );

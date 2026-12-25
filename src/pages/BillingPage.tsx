@@ -33,6 +33,7 @@ import {
   formatPlanPrice,
   getBillingAddon,
   getBillingPlan,
+  trialActive,
 } from '../domain/billing';
 import {
   MwButton,
@@ -44,6 +45,7 @@ import {
   formatUsd,
 } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { isSafeExternalUrl, safeExternalUrl } from '../components/mw/urlSafety';
 
 interface BillingSummary {
@@ -107,6 +109,7 @@ interface BillingSummary {
 interface BillingPageProps {
   state: MarketplaceState;
   initialPlanId?: string;
+  initialInterval?: 'monthly' | 'annual';
   onRefresh: () => Promise<void>;
   onNavigate?: (route: string) => void;
   onToast: (message: string, tone?: 'success' | 'error') => void;
@@ -174,6 +177,7 @@ function EntitlementMeterCard({ label, used, quota, unit, footnote, divide, upgr
 export const BillingPage: React.FC<BillingPageProps> = ({
   state,
   initialPlanId,
+  initialInterval,
   onRefresh,
   onNavigate,
   onToast,
@@ -181,7 +185,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
   const [summary, setSummary] = useState<BillingSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [interval, setInterval] = useState<BillingInterval>('monthly');
+  const [interval, setInterval] = useState<BillingInterval>(initialInterval || 'monthly');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [manageLink, setManageLink] = useState<string | null>(null);
   const [receiptEmail, setReceiptEmail] = useState<string>('');
@@ -196,7 +200,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
       setError('');
       setReceiptEmail((prev) => prev || data.organization.billingEmail);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load billing summary.');
+      setError(friendlyError(err, 'Unable to load billing summary.'));
     } finally {
       setLoading(false);
     }
@@ -205,6 +209,20 @@ export const BillingPage: React.FC<BillingPageProps> = ({
   useEffect(() => {
     loadSummary();
   }, [loadSummary]);
+
+  const [billingTick, setBillingTick] = useState(Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setBillingTick(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Deep-linked plan preselection (upgrade banners carry ?plan=...) scrolls to
+  // the plans section so the highlighted card is on screen.
+  useEffect(() => {
+    if (!highlightedPlan) return;
+    const el = document.getElementById('mw-plans-section');
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [highlightedPlan]);
 
   const startCheckout = async (payload: { planId?: string; addonId?: string; interval?: BillingInterval }) => {
     const key = payload.addonId ? `addon:${payload.addonId}` : `plan:${payload.planId}`;
@@ -246,7 +264,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
       }
       onToast('Checkout initialized.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to start checkout', 'error');
+      onToast(friendlyError(err, 'Unable to start checkout'), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -269,7 +287,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
           : 'Subscription will not renew. Access remains active through the period end.'
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to cancel subscription', 'error');
+      onToast(friendlyError(err, 'Unable to cancel subscription'), 'error');
     } finally {
       setBusyKey(null);
     }
@@ -290,7 +308,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
           : 'Test email saved to the sandbox outbox (no external delivery).'
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to send test email', 'error');
+      onToast(friendlyError(err, 'Unable to send test email'), 'error');
     } finally {
       setSendingEmail(false);
     }
@@ -452,7 +470,25 @@ export const BillingPage: React.FC<BillingPageProps> = ({
                 </p>
               </div>
             ) : (
-              <p className="text-xs text-[var(--mw-color-text-muted)]">No active paid subscription on file.</p>
+              <div className="text-right space-y-1">
+                <p className="text-xs text-[var(--mw-color-text-muted)]">No active paid subscription on file.</p>
+                {(() => {
+                  const org = state.organization;
+                  if (!org?.trialStartAt || !org?.trialEndsAt || !trialActive({ organization: org })) return null;
+                  const ms = new Date(org.trialEndsAt).getTime() - billingTick;
+                  const days = Math.floor(ms / 86_400_000);
+                  const hours = Math.floor((ms % 86_400_000) / 3_600_000);
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate?.('/app/billing?plan=enterprise_growth')}
+                      className="text-[11px] font-mono-tech text-[var(--mw-color-accent-primary)] hover:underline"
+                    >
+                      Trial ends in {days}d {hours}h · upgrade to keep access
+                    </button>
+                  );
+                })()}
+              </div>
             )}
           </div>
 

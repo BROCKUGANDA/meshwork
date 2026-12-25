@@ -16,6 +16,7 @@ const stamp = Date.now().toString(36).toUpperCase();
 
 let passed = 0;
 let sessionCookie = '';
+let csrfToken = '';
 const failures = [];
 const check = (cond, label, detail = '') => {
   if (cond) {
@@ -28,11 +29,22 @@ const check = (cond, label, detail = '') => {
 };
 
 async function api(path, { method = 'GET', body, headers = {} } = {}) {
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase());
+  if (mutating && sessionCookie && !csrfToken) {
+    // Warm up the CSRF token cookie with one authenticated GET before mutating.
+    const warm = await fetch(`${BASE}/api/v1/state`, { headers: { Cookie: sessionCookie } });
+    const warmCookies = typeof warm.headers.getSetCookie === 'function' ? warm.headers.getSetCookie() : [];
+    for (const raw of warmCookies) {
+      const c = raw.match(/csrf_token=([^;]+)/);
+      if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
+    }
+  }
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers: {
       ...(body !== undefined && !headers['Content-Type'] ? { 'Content-Type': 'application/json' } : {}),
-      ...(sessionCookie ? { Cookie: sessionCookie } : {}),
+      ...(sessionCookie ? { Cookie: csrfToken ? `${sessionCookie}; csrf_token=${csrfToken}` : sessionCookie } : {}),
+      ...(mutating && sessionCookie && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
       ...headers,
     },
     body: body !== undefined ? (typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body)) : undefined,
@@ -41,6 +53,8 @@ async function api(path, { method = 'GET', body, headers = {} } = {}) {
   for (const raw of setCookies) {
     const m = raw.match(/mw_session=([^;]+)/);
     if (m && m[1]) sessionCookie = `mw_session=${m[1]}`;
+    const c = raw.match(/csrf_token=([^;]+)/);
+    if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
   }
   const text = await res.text();
   let parsed = null;

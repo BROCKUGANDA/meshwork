@@ -10,6 +10,7 @@ import {
 } from '../domain/engine';
 import { MwButton, MwModal, MwSectionHeader, MwStatusText, formatShortDate } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { downloadExportFile } from '../lib/download';
 
 interface PaymentsPageProps {
@@ -78,7 +79,7 @@ export const PaymentsPage: React.FC<PaymentsPageProps> = ({
       setReplayResult(`Replay result: ${res.inserted} inserted, ${res.skippedDuplicates} duplicate posting(s) blocked by idempotency keys.`);
       onToast(`Idempotency check passed — ${res.skippedDuplicates} duplicate(s) blocked.`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Replay test failed', 'error');
+      onToast(friendlyError(err, 'Replay test failed'), 'error');
     }
   };
 
@@ -130,7 +131,7 @@ export const PaymentsPage: React.FC<PaymentsPageProps> = ({
           : `Payout account saved (${res.account.status.replace(/_/g, ' ')}). ${res.account.note || ''}`.trim()
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to register payout account', 'error');
+      onToast(friendlyError(err, 'Unable to register payout account'), 'error');
     } finally {
       setCreatingPayoutAccount(false);
     }
@@ -161,7 +162,7 @@ export const PaymentsPage: React.FC<PaymentsPageProps> = ({
       setPayoutInlineNote(msg);
       onToast(msg);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to create payout', 'error');
+      onToast(friendlyError(err, 'Unable to create payout'), 'error');
     } finally {
       setRequestingPayout(false);
     }

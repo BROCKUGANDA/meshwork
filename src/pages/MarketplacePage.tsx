@@ -17,6 +17,7 @@ import {
 import type { AgentSortKey, MarketplaceState } from '../domain/types';
 import { filterAndSortAgents } from '../domain/engine';
 import { apiRequest } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { downloadExportFile } from '../lib/download';
 import { MwAgentCard } from '../components/mw/MwAgentCard';
 import { MwSpecializationMark } from '../components/mw/MwMarks';
@@ -98,7 +99,7 @@ export const MarketplacePage: React.FC<MarketplacePageProps> = ({
       await onRefresh();
       onToast(res.bookmarked ? 'Added specialist to bookmarks.' : 'Removed from bookmarks.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to update bookmark', 'error');
+      onToast(friendlyError(err, 'Unable to update bookmark'), 'error');
     }
   };
 
@@ -140,7 +141,7 @@ export const MarketplacePage: React.FC<MarketplacePageProps> = ({
       setSaveOpen(false);
       onToast('Saved marketplace filter preset.');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to save search', 'error');
+      onToast(friendlyError(err, 'Unable to save search'), 'error');
     }
   };
 
@@ -169,7 +170,7 @@ export const MarketplacePage: React.FC<MarketplacePageProps> = ({
       setSemanticEngine(res.engine || '');
       setSemanticSearched(true);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Semantic search failed', 'error');
+      onToast(friendlyError(err, 'Semantic search failed'), 'error');
     } finally {
       setSemanticLoading(false);
     }

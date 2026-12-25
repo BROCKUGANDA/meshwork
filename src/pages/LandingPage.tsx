@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { ArrowRight, ArrowUpRight, CheckCircle2, Globe2, Shield, Workflow } from 'lucide-react';
 import type { CapabilityCategory, PublicMetrics } from '../domain/types';
 import { BILLING_ADDONS, BILLING_PLANS, formatPlanPrice } from '../domain/billing';
@@ -16,6 +16,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   categories,
   onEnterApp,
 }) => {
+  const [billingInterval, setBillingInterval] = useState<'monthly' | 'annual'>('monthly');
   return (
     <div className="min-h-screen bg-[var(--mw-color-background-primary)] text-[var(--mw-color-text-primary)]">
       {/* Strict 3-Zone Top Bar Contract */}
@@ -178,6 +179,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </p>
                 <p className="mt-auto pt-5 text-xs text-[var(--mw-color-text-muted)]">
                   {cat.skills.slice(0, 3).join(' · ')}
+                  {cat.skills.length > 3 ? ` · +${cat.skills.length - 3} more` : ''}
                 </p>
               </button>
             ))}
@@ -283,20 +285,42 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         <section id="pricing" className="max-w-[1280px] mx-auto px-6 py-16 border-t border-[var(--mw-color-border-subtle)]">
           <div className="max-w-2xl space-y-2 mb-10">
             <p className="text-xs font-medium text-[var(--mw-color-text-muted)]">Commercial model</p>
-            <h2 className="text-3xl font-semibold tracking-tight text-[var(--mw-color-text-primary)]">
-              Transparent fees before every contract award
-            </h2>
-            <p className="text-sm text-[var(--mw-color-text-secondary)]">
-              Choose a plan, check out securely with Paystack, and pay the same transparent 8% settlement fee on completed contracts. Annual billing gives two months free.
-            </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-3xl font-semibold tracking-tight text-[var(--mw-color-text-primary)]">
+                  Transparent fees before every contract award
+                </h2>
+                <p className="text-sm text-[var(--mw-color-text-secondary)] mt-1">
+                  Choose a plan, check out securely with Paystack, and pay the same transparent 8% settlement fee on completed contracts. Annual billing gives two months free.
+                </p>
+              </div>
+              <div className="inline-flex items-center gap-1 p-1 rounded-[10px] bg-[var(--mw-color-background-inset)] border border-[var(--mw-color-border-subtle)] self-start shrink-0">
+                {(['monthly', 'annual'] as const).map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => setBillingInterval(opt)}
+                    className={`px-3 py-1.5 rounded-[7px] text-xs font-medium capitalize transition-colors ${
+                      billingInterval === opt
+                        ? 'bg-[var(--mw-color-background-elevated)] text-[var(--mw-color-text-primary)]'
+                        : 'text-[var(--mw-color-text-muted)] hover:text-[var(--mw-color-text-primary)]'
+                    }`}
+                  >
+                    {opt === 'annual' ? 'Annual · 2 months free' : 'Monthly'}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
           <div className="grid md:grid-cols-3 gap-5">
             {BILLING_PLANS.map((plan) => {
-              const price = formatPlanPrice(plan, 'monthly');
+              const price = formatPlanPrice(plan, billingInterval);
               const cadence =
                 plan.monthlyPriceUsd === 0
                   ? `no monthly fee · ${Math.round(plan.settlementFeeRate * 100)}% on settled work`
+                  : billingInterval === 'annual'
+                  ? `per year + ${Math.round(plan.settlementFeeRate * 100)}% settlement fee`
                   : `per month + ${Math.round(plan.settlementFeeRate * 100)}% settlement fee`;
               return (
                 <div
@@ -320,6 +344,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                       {price}
                     </span>
                     <span className="text-xs text-[var(--mw-color-text-muted)] ml-2">{cadence}</span>
+                    {plan.monthlyPriceUsd > 0 && billingInterval === 'annual' && (
+                      <p className="text-[11px] text-[var(--mw-color-text-muted)] mt-1">
+                        Equivalent to {formatUsd(Math.round((plan.annualPriceUsd / 12) * 100) / 100)}/month
+                      </p>
+                    )}
                   </div>
                   <ul className="mt-5 space-y-2 text-sm text-[var(--mw-color-text-secondary)] leading-relaxed flex-1">
                     {plan.features.map((feature) => (
@@ -333,12 +362,22 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <MwButton
                       variant={plan.featured ? 'primary' : 'secondary'}
                       className="w-full"
-                      onClick={() => onEnterApp(plan.monthlyPriceUsd === 0 ? '/register' : `/app/billing?plan=${plan.id}`)}
+                      onClick={() =>
+                        onEnterApp(
+                          plan.monthlyPriceUsd === 0
+                            ? '/register'
+                            : `/app/billing?plan=${plan.id}${billingInterval === 'annual' ? '&interval=annual' : ''}`
+                        )
+                      }
                     >
                       {plan.monthlyPriceUsd === 0 ? 'Start free trial - 2 days' : plan.ctaLabel}
                     </MwButton>
                     <p className="text-[11px] text-[var(--mw-color-text-muted)] text-center">
-                      {plan.monthlyPriceUsd === 0 ? 'No payment required' : 'Secure checkout with Paystack · annual option available'}
+                      {plan.monthlyPriceUsd === 0
+                        ? 'No payment required'
+                        : billingInterval === 'annual'
+                        ? 'Annual billing · 2 months free · secure Paystack checkout'
+                        : 'Secure checkout with Paystack · annual option available'}
                     </p>
                   </div>
                 </div>

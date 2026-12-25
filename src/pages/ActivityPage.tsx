@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Bell, CheckCheck, Download, Eye, Mail, RefreshCw, Send, Trash2 } from 'lucide-react';
 import type { EmailOutboxItem, MarketplaceState, NotificationPrefs } from '../domain/types';
 import { apiRequest } from '../lib/api';
+import { friendlyError, friendlyText } from '../lib/friendlyError';
 import { downloadExportFile } from '../lib/download';
 import {
   MwButton,
@@ -74,7 +75,7 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
           : 'Test email saved to the sandbox outbox (no external delivery).'
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to send test email', 'error');
+      onToast(friendlyError(err, 'Unable to send test email'), 'error');
     } finally {
       setSendingTest(false);
     }
@@ -90,11 +91,11 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
           ? 'Email accepted for delivery.'
           : res.status === 'simulated'
           ? 'Email remains in the sandbox outbox (no external delivery).'
-          : `Email could not be sent${res.error ? ` — ${res.error}` : ''}`,
+          : `Email could not be sent${res.error ? ` — ${friendlyText(res.error, 'delivery failed')}` : ''}`,
         res.status === 'failed' ? 'error' : 'success'
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Retry failed', 'error');
+      onToast(friendlyError(err, 'Retry failed'), 'error');
     } finally {
       setRetryingEmailId(null);
     }
@@ -119,7 +120,7 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
       });
       await onRefresh();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Unable to save preference', 'error');
+      onToast(friendlyError(err, 'Unable to save preference'), 'error');
     }
   };
 
@@ -139,7 +140,7 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
       await downloadExportFile('audit', format);
       onToast(`Downloaded audit log (${format.toUpperCase()}).`);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Export failed', 'error');
+      onToast(friendlyError(err, 'Export failed'), 'error');
     }
   };
 
@@ -428,7 +429,7 @@ export const ActivityPage: React.FC<ActivityPageProps> = ({
                             {m.resourceId ? ` · ${m.resourceId}` : ''}
                           </p>
                           {m.error && (
-                            <p className="text-[11px] text-[var(--mw-color-warning)] mt-1 line-clamp-2">{m.error}</p>
+                            <p className="text-[11px] text-[var(--mw-color-warning)] mt-1 line-clamp-2">{friendlyText(m.error, 'Delivery failed')}</p>
                           )}
                         </td>
                         <td className="py-3 px-4 max-w-[200px]">

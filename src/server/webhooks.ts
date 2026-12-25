@@ -22,6 +22,9 @@ export const WEBHOOK_EVENTS = [
   'artifact.submitted',
   'verification.completed',
   'billing.payment_confirmed',
+  'billing.subscription.renewed',
+  'billing.subscription.cancelled',
+  'billing.subscription.payment_failed',
   'dispute.opened',
   'dispute.resolved',
 ] as const;
@@ -88,14 +91,22 @@ export async function enqueueWebhookEvent(
     state.webhookDeliveries.unshift(log);
     if (state.webhookDeliveries.length > 100) state.webhookDeliveries = state.webhookDeliveries.slice(0, 100);
     try {
-      await enqueueJob({
+      const enqueued = await enqueueJob({
         tenantId,
         type: 'webhook.deliver',
         payload: { webhookId: wh.id, deliveryId, eventId, eventType, data: payload },
         dedupeKey: options?.dedupeKey ? `${options.dedupeKey}:${wh.id}` : undefined,
         maxAttempts: 5,
       });
-      queued += 1;
+      if (enqueued.duplicate) {
+        // Dedupe hit: no new job was inserted, so this log must not sit pending
+        // forever waiting for a delivery that will never run.
+        log.status = 'duplicate';
+        log.error = 'Duplicate delivery already queued for this event.';
+        log.deliveredAt = new Date().toISOString();
+      } else {
+        queued += 1;
+      }
     } catch (err) {
       log.status = 'failed';
       log.error = `Unable to queue delivery: ${err instanceof Error ? err.message : 'unknown error'}`;

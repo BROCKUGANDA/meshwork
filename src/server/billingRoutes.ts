@@ -16,6 +16,7 @@ import {
   BILLING_ADDONS,
   BILLING_PLANS,
   LIVE_WORKSPACE_STATUSES,
+  applyCycleReset,
   computePeriodEnd,
   effectivePlanEntitlements,
   emailQuota,
@@ -24,10 +25,12 @@ import {
   getBillingAddon,
   getBillingPlan,
   getPlanAmountUsd,
+  maybeResetCycleMeters,
   planByName,
   seatLimit,
   storageQuotaBytes,
   summarizeBillingRevenue,
+  sweepLapsedAddonGrants,
   trialActive,
   workspaceLimit,
 } from '../domain/billing';
@@ -55,6 +58,7 @@ import {
   recipientsFor,
   retryOutboxEmail,
   verifyResendWebhookSignature,
+  claimResendWebhookMessageId,
 } from './email';
 import { postIdempotentLedgerEntries } from '../domain/engine';
 import type {
@@ -119,8 +123,28 @@ function pushAudit(
 
 function nextInvoiceNumber(state: MarketplaceState, prefix: 'INV' | 'ADD' = 'INV'): string {
   const year = new Date().getUTCFullYear();
-  const seq = String(state.billingInvoices.length + 1).padStart(4, '0');
-  return `MW-${prefix}-${year}-${seq}`;
+  // Stable persisted counter: the invoice ring caps at 200 rows, so deriving the
+  // sequence from array length recycles numbers (and ledger idempotency keys)
+  // once the cap evicts old invoices. Seed past legacy length-based numbering
+  // once so fresh numbers never collide with surviving invoices.
+  let seq = typeof state.billing.invoiceSeq === 'number' ? state.billing.invoiceSeq : 0;
+  if (!state.billing.invoiceSeq) {
+    let maxSuffix = 0;
+    for (const inv of state.billingInvoices) {
+      const m = /^MW-(INV|ADD)-(\d{4})-(\d{4})$/.exec(String(inv.invoiceNumber || ''));
+      if (m && m[2] === String(year)) {
+        const suffix = Number(m[3]);
+        if (Number.isFinite(suffix) && suffix > maxSuffix) maxSuffix = suffix;
+      }
+    }
+    // Legacy length-based numbering never exceeded the 200-row cap, so starting
+    // the counter past that range avoids recycling any legacy number outright.
+    seq = Math.max(maxSuffix, state.billingInvoices.length > 0 ? 200 : 0);
+  }
+  seq += 1;
+  state.billing.invoiceSeq = seq;
+  const padded = String(seq).padStart(4, '0');
+  return `MW-${prefix}-${year}-${padded}`;
 }
 
 function planCodeCacheKey(planId: BillingPlanId, interval: BillingInterval, currency: string) {
@@ -141,6 +165,46 @@ function recordWebhookEvent(
   }
 }
 
+/**
+ * Line items for a finalized overage settlement whose draft invoice was evicted
+ * (200-invoice cap) or never existed: rebuild them from the meter snapshot so
+ * each line label carries the `Usage overage — <meter>` suffix the arrears
+ * clearing loop matches, instead of a generic label that never deletes meters.
+ */
+function overageFallbackLineItems(state: MarketplaceState, tx: PaymentTransaction): BillingInvoice['lineItems'] {
+  const meta = (tx.metadata || {}) as Record<string, unknown>;
+  const snapshot =
+    Array.isArray(meta.meters)
+      ? (meta.meters as Array<{ meter: string; amountUsd?: number; units?: number }>)
+      : null;
+  if (snapshot && snapshot.length > 0) {
+    return snapshot.map((m) => {
+      const amountUsd = typeof m.amountUsd === 'number' ? m.amountUsd : 0;
+      const units = typeof m.units === 'number' ? m.units : 0;
+      return {
+        label: `Usage overage — ${String(m.meter)}`,
+        quantity: units > 0 ? units : 1,
+        unitUsd: units > 0 ? Math.round((amountUsd / units) * 100) / 100 : amountUsd,
+        amountUsd,
+      };
+    });
+  }
+  const meters = Object.keys(state.billing.overageUsd || {}).filter((m) => (state.billing.overageUsd[m] || 0) > 0);
+  if (meters.length > 0) {
+    return meters.map((m) => {
+      const amountUsd = state.billing.overageUsd[m] || 0;
+      const units = state.billing.overageUnits[m] || 0;
+      return {
+        label: `Usage overage — ${m}`,
+        quantity: units > 0 ? units : 1,
+        unitUsd: units > 0 ? Math.round((amountUsd / units) * 100) / 100 : amountUsd,
+        amountUsd,
+      };
+    });
+  }
+  return [{ label: 'Usage overage settlement', quantity: 1, unitUsd: tx.amountUsd, amountUsd: tx.amountUsd }];
+}
+
 interface WebhookDedupeRow {
   status: string;
   inFlight?: boolean;
@@ -151,7 +215,15 @@ interface WebhookDedupeRow {
 function webhookDedupeStore(state: MarketplaceState): Record<string, WebhookDedupeRow> {
   const billing = state.billing as MarketplaceState['billing'] & { webhookDedupe?: Record<string, WebhookDedupeRow> };
   if (!billing.webhookDedupe) billing.webhookDedupe = {};
-  return billing.webhookDedupe;
+  const store = billing.webhookDedupe;
+  const keys = Object.keys(store);
+  if (keys.length > 3000) {
+    const sorted = keys
+      .map((k) => ({ k, at: store[k].at }))
+      .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+    for (let i = 0; i < sorted.length - 3000; i += 1) delete store[sorted[i].k];
+  }
+  return store;
 }
 
 /** Keyed, persisted renewal dedupe store: survives invoice-ring eviction. */
@@ -262,7 +334,8 @@ async function finalizePaymentTransaction(
     state.billing.apiCallsIncluded = plan.includedApiCalls;
     state.billing.apiCallsUsed = 0;
     state.billing.apiCallsBilledOverage = 0;
-    state.billing.storageBytesUsed = 0;
+    // Stored bytes persist across plan changes: files stay in MinIO, so the
+    // quota counter keeps counting them (deletes refund bytes instead).
     state.billing.emailsSentThisCycle = 0;
     state.billing.exportsRunThisCycle = 0;
 
@@ -323,7 +396,7 @@ async function finalizePaymentTransaction(
         paystackReference: tx.reference,
         issuedAt: now,
         paidAt,
-        lineItems: [{ label: 'Usage overage settlement', quantity: 1, unitUsd: tx.amountUsd, amountUsd: tx.amountUsd }],
+        lineItems: overageFallbackLineItems(state, tx),
       };
     }
     for (const line of invoice.lineItems) {
@@ -352,7 +425,10 @@ async function finalizePaymentTransaction(
     const addon = getBillingAddon(tx.addonId || '');
     if (!addon) throw new Error(`Unknown add-on on transaction ${tx.reference}`);
     if (addon.grants.verificationRuns) {
-      state.billing.verificationRunsRemaining += addon.grants.verificationRuns;
+      // Purchased verification-run grants live on the persist-across-renewal
+      // counter so plan renewals/switches (which refresh the plan pool in
+      // verificationRunsRemaining) never wipe paid runs.
+      state.billing.verificationRunsGranted += addon.grants.verificationRuns;
     }
     if (addon.grants.apiCalls) {
       state.billing.apiCreditsRemaining += addon.grants.apiCalls;
@@ -545,7 +621,7 @@ async function activateZeroDollarPlan(state: MarketplaceState, plan: BillingPlan
   state.billing.apiCallsIncluded = plan.includedApiCalls;
   state.billing.apiCallsUsed = 0;
   state.billing.apiCallsBilledOverage = 0;
-  state.billing.storageBytesUsed = 0;
+  // Stored bytes persist across plan switches: quota counts stored bytes.
   state.billing.emailsSentThisCycle = 0;
   state.billing.exportsRunThisCycle = 0;
 
@@ -628,17 +704,49 @@ async function processSubscriptionRenewal(
   }
 
   // Keyed renewal dedupe: survives invoice-ring eviction and in-flight replays.
+  // The reference is recorded only after the renewal actually succeeded (or a
+  // duplicate invoice already exists): an error path must never leave the ref
+  // marked processed, or Paystack's retry would be swallowed as duplicate and
+  // the paid charge orphaned with no renewal and no refund path.
   const refs = renewalRefStore(state);
   const refKey = `renewal:${params.reference}`;
   if (refs[refKey] && refs[refKey].status === 'processed') {
     return { duplicate: true };
   }
-  refs[refKey] = { status: 'processed', at: new Date().toISOString() };
 
   const existingInvoice = state.billingInvoices.find(
     (inv) => inv.paystackReference && inv.paystackReference === params.reference
   );
-  if (existingInvoice) return { duplicate: true, invoice: existingInvoice };
+  if (existingInvoice) {
+    // Retry after a failed first attempt that already unshifted the invoice:
+    // complete the subscription period state idempotently so the paid charge is
+    // never orphaned, but never double-bill or re-drift the period.
+    const paidAtRetry = params.paidAt || new Date().toISOString();
+    const newPeriodEndRetry = computePeriodEnd(paidAtRetry, sub.interval);
+    if (sub.currentPeriodEnd !== newPeriodEndRetry) {
+      const oldEndRetry = sub.currentPeriodEnd;
+      sub.status = 'active';
+      sub.currentPeriodStart = paidAtRetry;
+      sub.currentPeriodEnd = newPeriodEndRetry;
+      sub.nextBillingAt = newPeriodEndRetry;
+      sub.updatedAt = new Date().toISOString();
+      const retryPlan = getBillingPlan(sub.planId);
+      if (retryPlan) {
+        state.organization.plan = retryPlan.name as MarketplaceState['organization']['plan'];
+        const periodEndedRetry = !oldEndRetry || paidAtRetry >= oldEndRetry;
+        if (periodEndedRetry) {
+          state.billing.verificationRunsRemaining = retryPlan.includedVerificationRuns;
+          state.billing.apiCallsIncluded = retryPlan.includedApiCalls;
+          state.billing.apiCallsUsed = 0;
+          state.billing.apiCallsBilledOverage = 0;
+          state.billing.emailsSentThisCycle = 0;
+          state.billing.exportsRunThisCycle = 0;
+        }
+      }
+    }
+    refs[refKey] = { status: 'processed', at: new Date().toISOString() };
+    return { duplicate: true, invoice: existingInvoice };
+  }
 
   const plan = getBillingPlan(sub.planId);
   if (!plan) return { duplicate: false };
@@ -650,6 +758,11 @@ async function processSubscriptionRenewal(
   if (chargedUsd <= 0 && catalogPrice > 0) {
     return { duplicate: false, ignored: true };
   }
+
+  // Validate the period edge before any mutation: a garbage paidAt throws here,
+  // before invoice/ledger/subscription writes, so a Paystack retry re-processes
+  // the renewal instead of orphaning the paid charge.
+  const newPeriodEnd = computePeriodEnd(paidAt, sub.interval);
 
   const invoiceNumber = nextInvoiceNumber(state, 'INV');
   const invoice: BillingInvoice = {
@@ -691,24 +804,29 @@ async function processSubscriptionRenewal(
     state.ledger = posted.ledger;
   }
 
+  // Entitlements reset only at the period boundary of the period actually
+  // ending: compare against the OLD period end captured before the advance,
+  // never the freshly computed one (early renewal before the old end keeps
+  // counters; a boundary charge resets them).
+  const oldPeriodEnd = sub.currentPeriodEnd;
   sub.status = 'active';
   sub.currentPeriodStart = paidAt;
-  sub.currentPeriodEnd = computePeriodEnd(paidAt, sub.interval);
-  sub.nextBillingAt = sub.currentPeriodEnd;
+  sub.currentPeriodEnd = newPeriodEnd;
+  sub.nextBillingAt = newPeriodEnd;
   // A scheduled cancellation is never silently cleared by a renewal webhook.
   sub.updatedAt = now;
   state.organization.plan = plan.name as MarketplaceState['organization']['plan'];
 
-  // Entitlements reset only at the period boundary; mid-period replays keep counters.
-  const periodEnded = !sub.currentPeriodEnd || paidAt >= sub.currentPeriodEnd;
+  const periodEnded = !oldPeriodEnd || paidAt >= oldPeriodEnd;
   if (periodEnded) {
     state.billing.verificationRunsRemaining = plan.includedVerificationRuns;
+    // Reset the cycle meters once per boundary: a lazy request-time reset may
+    // have already cleared them at this period end, and re-zeroing now would
+    // wipe usage metered since the boundary.
     state.billing.apiCallsIncluded = plan.includedApiCalls;
-    state.billing.apiCallsUsed = 0;
-    state.billing.apiCallsBilledOverage = 0;
-    state.billing.storageBytesUsed = 0;
-    state.billing.emailsSentThisCycle = 0;
-    state.billing.exportsRunThisCycle = 0;
+    if (state.billing.cycleResetKey !== oldPeriodEnd) {
+      applyCycleReset(state, oldPeriodEnd || newPeriodEnd);
+    }
   }
 
   pushAudit(
@@ -739,6 +857,19 @@ async function processSubscriptionRenewal(
       ],
     })
   );
+  await enqueueWebhookEvent(state, 'billing.subscription.renewed', {
+    summary: `Subscription ${sub.planName} renewed (${params.reference})`,
+    planName: plan.name,
+    amountUsd: chargedUsd,
+    currency: chargedCurrency,
+    periodEnd: sub.currentPeriodEnd,
+    reference: params.reference,
+    subscriptionId: sub.id,
+    invoiceNumber,
+  });
+  // Durable only after success: an error above must leave the reference unmarked
+  // so Paystack's retry re-processes instead of being swallowed as duplicate.
+  refs[refKey] = { status: 'processed', at: new Date().toISOString() };
   return { duplicate: false, invoice };
 }
 
@@ -807,6 +938,104 @@ export function overageUnitUsd(meter: string): number {
 }
 
 /**
+ * Reversal ledger for refund.* / charge.dispute webhooks: mirror the original
+ * payment entries (debit <-> credit swap) so refunded money stops being booked
+ * revenue / clearing credit. Idempotency-keyed per original entry so provider
+ * redelivery replays as duplicate skips.
+ */
+function postPaymentReversal(state: MarketplaceState, tx: PaymentTransaction, reference: string, nowIso: string): number {
+  const invoices = state.billingInvoices.filter((inv) => inv.transactionId === tx.id);
+  const invoiceNumbers = invoices.map((inv) => inv.invoiceNumber).filter(Boolean);
+  const reversal: LedgerEntry[] = [];
+  const seen = new Set<string>();
+  for (const invNum of invoiceNumbers) {
+    for (const entry of state.ledger) {
+      if (entry.contractId !== invNum) continue;
+      const key = `billing:refund:${entry.idempotencyKey || entry.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      reversal.push({
+        id: `LED-RF-${entry.id}-${crypto.randomBytes(3).toString('hex')}`,
+        idempotencyKey: key,
+        contractId: invNum,
+        txType: 'refund',
+        debitAccount: entry.creditAccount,
+        creditAccount: entry.debitAccount,
+        amountUsd: Math.round((entry.amountUsd || 0) * 100) / 100,
+        currency: entry.currency || 'USD',
+        provider: entry.provider || (tx.mode === 'live' ? 'Paystack' : 'Paystack (Test Mode)'),
+        jurisdiction: entry.jurisdiction || 'Global',
+        description: `Refund reversal ${reference} (${invNum})`,
+        timestamp: nowIso,
+        reconciled: tx.mode === 'live',
+      } as LedgerEntry);
+    }
+  }
+  const payable = reversal.filter((e) => Number.isFinite(e.amountUsd) && e.amountUsd > 0);
+  if (payable.length === 0) {
+    // No invoice-backed entries to mirror (e.g. renewal booked by reference):
+    // reverse the transaction amount against the payment clearing account pair.
+    reversal.push({
+      id: `LED-RF-${tx.id}-${crypto.randomBytes(3).toString('hex')}`,
+      idempotencyKey: `billing:refund:tx:${tx.id}`,
+      contractId: tx.organizationId,
+      txType: 'refund',
+      debitAccount: 'revenue:refunds',
+      creditAccount: 'asset:paystack_clearing',
+      amountUsd: Math.round((tx.amountUsd || 0) * 100) / 100,
+      currency: 'USD',
+      provider: tx.mode === 'live' ? 'Paystack' : 'Paystack (Test Mode)',
+      jurisdiction: 'Global',
+      description: `Refund reversal ${reference}`,
+      timestamp: nowIso,
+      reconciled: tx.mode === 'live',
+    } as LedgerEntry);
+  }
+  const safePayable = payable.filter((e) => Number.isFinite(e.amountUsd) && e.amountUsd > 0);
+  if (safePayable.length === 0) return 0;
+  const posted = postIdempotentLedgerEntries(state.ledger, safePayable);
+  state.ledger = posted.ledger;
+  return posted.inserted;
+}
+
+/**
+ * Invoice-backed reversal (renewal charges book entries without a checkout tx row):
+ * mirror ledger entries whose contractId matches the invoice number.
+ */
+function postInvoiceReversal(state: MarketplaceState, invoice: BillingInvoice, reference: string, nowIso: string): number {
+  const invNum = invoice.invoiceNumber;
+  if (!invNum) return 0;
+  const reversal: LedgerEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of state.ledger) {
+    if (entry.contractId !== invNum) continue;
+    const key = `billing:refund:inv:${entry.idempotencyKey || entry.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    reversal.push({
+      id: `LED-RFI-${entry.id}-${crypto.randomBytes(3).toString('hex')}`,
+      idempotencyKey: key,
+      contractId: invNum,
+      txType: 'refund',
+      debitAccount: entry.creditAccount,
+      creditAccount: entry.debitAccount,
+      amountUsd: Math.round((entry.amountUsd || 0) * 100) / 100,
+      currency: 'USD',
+      provider: entry.provider || 'Paystack',
+      jurisdiction: entry.jurisdiction || 'Global',
+      description: `Refund reversal ${reference} (${invNum})`,
+      timestamp: nowIso,
+      reconciled: invoice.status === 'paid' && invoice.paystackReference === reference,
+    } as LedgerEntry);
+  }
+  const payable = reversal.filter((e) => Number.isFinite(e.amountUsd) && e.amountUsd > 0);
+  if (payable.length === 0) return 0;
+  const posted = postIdempotentLedgerEntries(state.ledger, payable);
+  state.ledger = posted.ledger;
+  return posted.inserted;
+}
+
+/**
  * Record a billable overage line (USD per meter) when prepaid packs are
  * exhausted; the draft overage invoice route settles these arrears.
  */
@@ -836,6 +1065,7 @@ export function verificationRunsAvailable(state: MarketplaceState): number {
  * first; prepaid API credits cover overage. Throws when both are exhausted.
  */
 export function consumeApiCall(state: MarketplaceState): { source: 'included' | 'credits' } {
+  maybeResetCycleMeters(state);
   if (state.billing.apiCallsUsed < state.billing.apiCallsIncluded) {
     state.billing.apiCallsUsed += 1;
     return { source: 'included' };
@@ -867,26 +1097,31 @@ export function currentBillingPlan(state: MarketplaceState): BillingPlan {
 }
 
 export function seatLimitFor(state: MarketplaceState): number {
+  sweepLapsedAddonGrants(state);
   const plan = currentBillingPlan(state);
   return seatLimit(plan, state.billing.seatsGranted);
 }
 
 export function storageQuotaBytesFor(state: MarketplaceState): number {
+  sweepLapsedAddonGrants(state);
   const plan = currentBillingPlan(state);
   return storageQuotaBytes(plan, state.billing.storageGrantedMb);
 }
 
 export function emailQuotaFor(state: MarketplaceState): number {
+  sweepLapsedAddonGrants(state);
   const plan = currentBillingPlan(state);
   return emailQuota(plan, state.billing.emailsGranted);
 }
 
 export function exportQuotaFor(state: MarketplaceState): number {
+  sweepLapsedAddonGrants(state);
   const plan = currentBillingPlan(state);
   return exportQuota(plan, state.billing.exportsGranted);
 }
 
 export function workspaceLimitFor(state: MarketplaceState): number {
+  sweepLapsedAddonGrants(state);
   const plan = currentBillingPlan(state);
   return workspaceLimit(plan, state.billing.workspacesGranted);
 }
@@ -905,18 +1140,30 @@ const UPGRADE_PROMPT = 'upgrade your plan';
 
 /** Meter one artifact upload; throws 403-class quota error over the plan+add-on storage quota. */
 export function consumeStorageUpload(state: MarketplaceState, bytes: number): void {
+  maybeResetCycleMeters(state);
   const quota = storageQuotaBytesFor(state);
   if (state.billing.storageBytesUsed + bytes > quota) {
     throw new QuotaExceededError(
-      `Storage quota exceeded: ${fmtBytes(state.billing.storageBytesUsed)} of ${fmtBytes(quota)} used this cycle. Free up storage or ${UPGRADE_PROMPT} to keep uploading deliverables.`,
+      `Storage quota exceeded: ${fmtBytes(state.billing.storageBytesUsed)} of ${fmtBytes(quota)} stored. Free up storage or ${UPGRADE_PROMPT} to keep uploading deliverables.`,
       'UPGRADE_REQUIRED'
     );
   }
   state.billing.storageBytesUsed += bytes;
 }
 
+/**
+ * Refund metered bytes when stored objects leave (failed upload rollback). The
+ * quota counts bytes actually stored, so deletes refund instead of waiting for
+ * a cycle reset that would zero persistent storage.
+ */
+export function refundStorageBytes(state: MarketplaceState, bytes: number): void {
+  const refund = Math.max(0, Math.min(Math.round(bytes), Math.max(0, state.billing.storageBytesUsed)));
+  state.billing.storageBytesUsed -= refund;
+}
+
 /** Meter one audit export run; throws over the plan+add-on export quota. */
 export function consumeExportRun(state: MarketplaceState): void {
+  maybeResetCycleMeters(state);
   const quota = exportQuotaFor(state);
   if (state.billing.exportsRunThisCycle >= quota) {
     throw new QuotaExceededError(
@@ -1193,6 +1440,13 @@ async function handlePaystackWebhookEvent(
           data: { planName: sub.planName, reason, modeLabel: 'Live' },
         })
       );
+      await enqueueWebhookEvent(state, 'billing.subscription.payment_failed', {
+        summary: `Renewal payment failed for ${sub.planName}`,
+        planName: sub.planName,
+        reason,
+        subscriptionId: sub.id,
+        periodEnd: sub.currentPeriodEnd,
+      });
       return { status: 'processed', note: `Marked ${sub.id} past_due after failed renewal (${reason}).` };
     }
 
@@ -1227,12 +1481,14 @@ async function handlePaystackWebhookEvent(
         (s) => s.organizationId === sub.organizationId && s.id !== sub.id && (s.status === 'active' || s.status === 'past_due' || s.status === 'non_renewing')
       );
       if (!hasOtherActive) {
+        sweepLapsedAddonGrants(state);
         const fallback = getBillingPlan('operator_exchange');
         state.organization.plan = 'Operator Exchange';
         if (fallback) {
           state.billing.verificationRunsRemaining = fallback.includedVerificationRuns;
           state.billing.apiCallsIncluded = fallback.includedApiCalls;
-          state.billing.storageBytesUsed = 0;
+          // Stored bytes persist across cancellation: files stay in MinIO, so
+          // the quota counter keeps counting them until they are deleted.
           state.billing.emailsSentThisCycle = 0;
           state.billing.exportsRunThisCycle = 0;
         }
@@ -1252,6 +1508,12 @@ async function handlePaystackWebhookEvent(
           data: { planName: sub.planName, periodEnd: sub.currentPeriodEnd.slice(0, 10) },
         })
       );
+      await enqueueWebhookEvent(state, 'billing.subscription.cancelled', {
+        summary: `Subscription ${sub.planName} disabled at Paystack`,
+        planName: sub.planName,
+        subscriptionId: sub.id,
+        periodEnd: sub.currentPeriodEnd,
+      });
       return { status: 'processed', note: `Subscription ${sub.id} disabled and entitlements downgraded.` };
     }
 
@@ -1269,8 +1531,50 @@ async function handlePaystackWebhookEvent(
       };
     }
 
-    default:
+    default: {
+      // Reversal events: refund.* and charge.dispute must reverse the booked
+      // payment entries so refunded money stops being revenue/clearing credit.
+      if (eventType.startsWith('refund.') || eventType.startsWith('charge.dispute')) {
+        const reversalReference = String(data.reference || data.id || eventKey || 'refund');
+        const txIdRef = data.transaction && typeof data.transaction === 'object' ? String((data.transaction as Record<string, unknown>).reference || '') : '';
+        const tx =
+          state.paymentTransactions.find((t) => t.reference === String(data.reference || '')) ||
+          state.paymentTransactions.find((t) => txIdRef && t.reference === txIdRef) ||
+          state.paymentTransactions.find((t) => data.id !== undefined && Number(t.paystackTransactionId) === Number(data.id));
+        if (!tx) {
+          // Renewal-style charges book invoice-backed entries without a checkout
+          // transaction row: mirror the matching invoice's ledger entries anyway.
+          const invByRef = state.billingInvoices.find((inv) => inv.paystackReference === reversalReference);
+          if (invByRef) {
+            const nowIso = new Date().toISOString();
+            const inserted = postInvoiceReversal(state, invByRef, reversalReference, nowIso);
+            pushAudit(state, 'Paystack Webhook', `billing.${eventType.replace(/\./g, '_')}`, invByRef.invoiceNumber, `${eventType} reversal posted ${inserted} ledger entries for invoice ${invByRef.invoiceNumber}.`, 'flagged');
+            pushNotification(state, {
+              title: `Payment reversed — ${eventType}`,
+              body: `Paystack reported ${eventType} for invoice ${invByRef.invoiceNumber}; reversal ledger posted.`,
+              category: 'payment',
+              targetRoute: '/app/billing',
+            });
+            return { status: 'processed', note: `${eventType} reversal posted ${inserted} ledger entries for invoice ${invByRef.invoiceNumber}.` };
+          }
+          pushAudit(state, 'Paystack Webhook', `billing.${eventType.replace(/\./g, '_')}`, reversalReference, `Paystack ${eventType} did not match a local payment transaction.`, 'flagged');
+          return { status: 'ignored', note: `${eventType} did not match a local payment transaction ${reversalReference}.` };
+        }
+        const nowIso = new Date().toISOString();
+        const inserted = postPaymentReversal(state, tx, reversalReference, nowIso);
+        tx.status = 'reversed';
+        tx.updatedAt = nowIso;
+        pushAudit(state, 'Paystack Webhook', `billing.${eventType.replace(/\./g, '_')}`, tx.id, `${eventType} reversal posted ${inserted} ledger entries for ${tx.reference}.`, 'flagged');
+        pushNotification(state, {
+          title: `Payment reversed — ${eventType}`,
+          body: `Paystack reported ${eventType} for transaction ${tx.reference}; reversal ledger posted.`,
+          category: 'payment',
+          targetRoute: '/app/billing',
+        });
+        return { status: 'processed', note: `${eventType} reversal posted ${inserted} ledger entries for ${tx.reference}.` };
+      }
       return { status: 'ignored', note: `Unhandled Paystack event type "${eventType}".` };
+    }
   }
 }
 
@@ -1706,7 +2010,18 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
       mode: cfg.mode,
       provider: 'paystack',
       customerEmail: billingEmail(state),
-      metadata: { purpose: 'overage', organizationId: state.organization.id },
+      metadata: {
+        purpose: 'overage',
+        organizationId: state.organization.id,
+        // Snapshot of the meters this settlement covers: the draft invoice can be
+        // evicted by the 200-invoice cap before the late webhook, and the fallback
+        // branch needs the meter labels to clear exactly these arrears.
+        meters: meters.map((m) => ({
+          meter: m,
+          amountUsd: state.billing.overageUsd[m] || 0,
+          units: state.billing.overageUnits[m] || 0,
+        })),
+      },
       verificationStatus: 'unverified',
       createdAt: now,
       updatedAt: now,
@@ -1861,6 +2176,29 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
     await runWithContext({ tenantId, authType: 'system' }, async () => {
       const state = loadState(tenantId);
       const dedupe = webhookDedupeStore(state);
+      // Legacy-signed replays carry no timestamp window, so bind replay
+      // protection to a nonce over the raw body: once the identical body has been
+      // processed successfully, any replay (even after eventKey eviction) is
+      // refused; error-status retries still re-process.
+      if (verification.scheme === 'x-paystack-signature') {
+        const rawNonceKey = `rawbody:${crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 24)}`;
+        const rawPrior = dedupe[rawNonceKey];
+        if (rawPrior && rawPrior.status === 'processed') {
+          recordWebhookEvent(state, {
+            provider: 'paystack',
+            eventType,
+            eventKey,
+            reference: typeof data.reference === 'string' ? data.reference : undefined,
+            signatureScheme: verification.scheme,
+            status: 'duplicate',
+            note: `Replayed legacy-signed webhook body already processed; no state mutation applied.`,
+          });
+          saveState(state, tenantId);
+          res.status(200).json({ received: true, duplicate: true, status: 'duplicate' });
+          return;
+        }
+        if (!rawPrior) dedupe[rawNonceKey] = { status: 'processing', inFlight: true, at: new Date().toISOString() };
+      }
       const prior = dedupe[eventKey];
       if (prior && (prior.status === 'processed' || prior.inFlight)) {
         recordWebhookEvent(state, {
@@ -1872,6 +2210,15 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
           status: 'duplicate',
           note: `Duplicate delivery of already-processed event ${eventKey}; no state mutation applied.`,
         });
+        if (verification.scheme === 'x-paystack-signature') {
+          const rawNonceKeyDup = `rawbody:${crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 24)}`;
+          const rawRowDup = dedupe[rawNonceKeyDup];
+          if (rawRowDup) {
+            rawRowDup.inFlight = false;
+            rawRowDup.status = 'duplicate';
+            rawRowDup.at = new Date().toISOString();
+          }
+        }
         saveState(state, tenantId);
         res.status(200).json({ received: true, duplicate: true, status: 'duplicate' });
         return;
@@ -1895,6 +2242,15 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
           dedupeRow.status = result.status;
           dedupeRow.at = new Date().toISOString();
         }
+        if (verification.scheme === 'x-paystack-signature') {
+          const rawNonceKey = `rawbody:${crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 24)}`;
+          const rawRow = dedupe[rawNonceKey];
+          if (rawRow) {
+            rawRow.inFlight = false;
+            rawRow.status = result.status;
+            rawRow.at = new Date().toISOString();
+          }
+        }
         saveState(state, tenantId);
         if (result.status === 'processed') {
           broadcastEvent({ type: 'billing.webhook_processed', summary: `${eventType} processed`, timestamp: new Date().toISOString() });
@@ -1917,6 +2273,15 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
           dedupeRow.inFlight = false;
           dedupeRow.status = 'error';
           dedupeRow.at = new Date().toISOString();
+        }
+        if (verification.scheme === 'x-paystack-signature') {
+          const rawNonceKey = `rawbody:${crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 24)}`;
+          const rawRow = dedupe[rawNonceKey];
+          if (rawRow) {
+            rawRow.inFlight = false;
+            rawRow.status = 'error';
+            rawRow.at = new Date().toISOString();
+          }
         }
         saveState(state, tenantId);
         sendError(res, 500, 'Webhook processing failed; Paystack will retry.', 'WEBHOOK_PROCESSING_ERROR');
@@ -2003,6 +2368,10 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
       secret,
     });
     if (!valid) return sendError(res, 401, 'Invalid Resend webhook signature.', 'INVALID_SIGNATURE');
+    const svixId = req.header('svix-id') || '';
+    if (svixId && !claimResendWebhookMessageId(svixId)) {
+      return res.json({ received: true, matched: false, duplicate: true });
+    }
 
     let payload: { type?: string; data?: { email_id?: string; to?: string[]; subject?: string } } = {};
     try {

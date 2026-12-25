@@ -163,7 +163,7 @@ export const BILLING_ADDONS: BillingAddon[] = [
     name: 'Storage 50 GB',
     category: 'storage',
     description: '50 GB of object-storage uploads per month for deliverables, evidence and audit exports.',
-    priceUsd: 29,
+    priceUsd: 39,
     unitLabel: '50 GB / month',
     grants: { storageMb: 51_200 },
   },
@@ -263,10 +263,29 @@ function entitlementsFromPlan(plan: BillingPlan): PlanEntitlements {
 export function trialActive(state: { organization: { trialStartAt?: string; trialEndsAt?: string } }, now: number = Date.now()): boolean {
   const { trialStartAt, trialEndsAt } = state.organization;
   if (!trialStartAt || !trialEndsAt) return false;
-  const start = new Date(trialStartAt).getTime();
+  const start = trialStartMs(state, now);
   const end = new Date(trialEndsAt).getTime();
   if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
   return now >= start && now < end;
+}
+
+/**
+ * Trial start clamped to now: a future-dated trialStartAt (clock skew, replayed
+ * signup, hand-edited state) must never leave an ungated pre-trial window, so
+ * the trial is treated as started now instead of granting access before it starts.
+ */
+export function trialStartMs(state: { organization: { trialStartAt?: string } }, now: number = Date.now()): number {
+  const { trialStartAt } = state.organization;
+  if (!trialStartAt) return Number.NaN;
+  const start = new Date(trialStartAt).getTime();
+  if (!Number.isFinite(start)) return Number.NaN;
+  return Math.min(start, now);
+}
+
+/** The trial window has begun (a future-dated start counts as begun now, clamped). */
+export function trialStarted(state: { organization: { trialStartAt?: string } }, now: number = Date.now()): boolean {
+  const start = trialStartMs(state, now);
+  return Number.isFinite(start) && now >= start;
 }
 
 export function trialExpired(state: { organization: { trialEndsAt?: string } }, now: number = Date.now()): boolean {
@@ -461,13 +480,129 @@ export function upgradeRequiredMessage(feature: PlanFeature): string {
   return `PLAN_UPGRADE_REQUIRED: ${labels[feature]} is an Enterprise feature. Upgrade your plan in Billing & Plans to unlock it.`;
 }
 
+/**
+ * A subscription Paystack still collects on keeps access. `active` plans bill
+ * normally; `past_due` is Paystack's retry window (dunning) while it keeps
+ * retrying the card; `non_renewing` (cancel-at-period-end) is paid through
+ * currentPeriodEnd and keeps access until that period ends.
+ */
+export function subscriptionKeepsAccess(sub: { status?: string; planId?: string; currentPeriodEnd?: string }): boolean {
+  const plan = getBillingPlan(planIdFromOrgPlan(sub.planId || ''));
+  if (!plan || plan.monthlyPriceUsd <= 0) return false;
+  if (sub.status === 'active') return true;
+  if (sub.status === 'past_due') return true;
+  if (sub.status === 'non_renewing') {
+    const end = sub.currentPeriodEnd ? new Date(sub.currentPeriodEnd).getTime() : Number.NaN;
+    return Number.isFinite(end) && Date.now() < end;
+  }
+  return false;
+}
+
 /** Money features (operator withdraw) need an active subscription; the free Operator Exchange plan covers operators. */
 export function tenantMoneyFeaturesAllowed(state: {
   organization: { id: string; plan: string; trialStartAt?: string; trialEndsAt?: string };
-  subscriptions: Array<{ organizationId: string; status: string }>;
+  subscriptions: Array<{ organizationId: string; status: string; planId?: string; currentPeriodEnd?: string }>;
 }): boolean {
   if (state.organization.plan === 'Operator Exchange') return true;
   // Trial signups keep money features while the trial is active.
   if (trialActive(state)) return true;
-  return state.subscriptions.some((s) => s.organizationId === state.organization.id && s.status === 'active');
+  return state.subscriptions.some(
+    (s) => s.organizationId === state.organization.id && subscriptionKeepsAccess({ status: s.status, planId: s.planId, currentPeriodEnd: s.currentPeriodEnd })
+  );
+}
+
+interface CycleMeterState {
+  organization: { plan: string; trialStartAt?: string; trialEndsAt?: string };
+  subscriptions?: Array<{ status?: string; planId?: string; currentPeriodEnd?: string; cancelAtPeriodEnd?: boolean }>;
+  billing: {
+    emailsSentThisCycle: number;
+    exportsRunThisCycle: number;
+    apiCallsUsed: number;
+    apiCallsBilledOverage: number;
+    apiCallsIncluded: number;
+    cycleResetKey?: string;
+    seatsGranted?: number;
+    storageGrantedMb?: number;
+    emailsGranted?: number;
+    exportsGranted?: number;
+    workspacesGranted?: number;
+    verificationRunsGranted?: number;
+    apiCreditsRemaining?: number;
+  };
+}
+
+/**
+ * Cycle meters reset on the period boundary even when no subscription renewal
+ * event ever arrives (free tenants, expired trials, lost webhooks). The check
+ * runs lazily at request time: once `now` passes the subscription's
+ * currentPeriodEnd (or the calendar month rolls over for plan-less tenants) the
+ * next metered request resets the cycle meters exactly once per boundary.
+ * Stored bytes are NOT reset: quota counts bytes actually stored.
+ */
+export function maybeResetCycleMeters(state: CycleMeterState, now: number = Date.now()): boolean {
+  sweepLapsedAddonGrants(state);
+  const billing = state.billing;
+  const liveSubs = (state.subscriptions || []).filter(
+    (s) => s.status === 'active' || s.status === 'past_due' || s.status === 'non_renewing'
+  );
+  let boundaryEnd = '';
+  for (const s of liveSubs) {
+    if (s.currentPeriodEnd && s.currentPeriodEnd > boundaryEnd) boundaryEnd = s.currentPeriodEnd;
+  }
+  let boundaryKey: string;
+  let due: boolean;
+  if (boundaryEnd) {
+    boundaryKey = boundaryEnd;
+    const endMs = new Date(boundaryEnd).getTime();
+    due = Number.isFinite(endMs) && now >= endMs;
+  } else {
+    boundaryKey = new Date(now).toISOString().slice(0, 7);
+    if (!billing.cycleResetKey) {
+      // First sighting of a plan-less tenant records the month without wiping usage.
+      billing.cycleResetKey = boundaryKey;
+      return false;
+    }
+    const seen = billing.cycleResetKey || '';
+    due = seen.slice(0, 7) !== boundaryKey;
+  }
+  if (!due) return false;
+  if (billing.cycleResetKey === boundaryKey) return false;
+  applyCycleReset(state, boundaryKey);
+  return true;
+}
+
+
+/**
+ * Add-on grants tied to a cancelled subscription lapse once no subscription of
+ * the organization keeps access (cancellation effective, or a cancel-at-period-
+ * end subscription past its paid period). Prepaid credit packs
+ * (apiCreditsRemaining) may persist. Idempotent; runs lazily with the cycle sweep.
+ */
+export function sweepLapsedAddonGrants(state: CycleMeterState): boolean {
+  if (trialActive(state)) return false;
+  const subs = state.subscriptions || [];
+  if (subs.length === 0) return false; // never subscribed: nothing cancelled to lapse
+  const keeps = subs.some((s) => s.status === 'pending' || subscriptionKeepsAccess({ status: s.status, planId: s.planId, currentPeriodEnd: s.currentPeriodEnd }));
+  if (keeps) return false;
+  const billing = state.billing;
+  let lapsed = false;
+  if (billing.seatsGranted) { billing.seatsGranted = 0; lapsed = true; }
+  if (billing.storageGrantedMb) { billing.storageGrantedMb = 0; lapsed = true; }
+  if (billing.emailsGranted) { billing.emailsGranted = 0; lapsed = true; }
+  if (billing.exportsGranted) { billing.exportsGranted = 0; lapsed = true; }
+  if (billing.workspacesGranted) { billing.workspacesGranted = 0; lapsed = true; }
+  if (billing.verificationRunsGranted) { billing.verificationRunsGranted = 0; lapsed = true; }
+  return lapsed;
+}
+
+/** Zero the cycle meters for the period identified by boundaryKey (once per boundary). */
+export function applyCycleReset(state: CycleMeterState, boundaryKey: string): void {
+  const billing = state.billing;
+  const entitlements = effectivePlanEntitlements(state);
+  billing.emailsSentThisCycle = 0;
+  billing.exportsRunThisCycle = 0;
+  billing.apiCallsUsed = 0;
+  billing.apiCallsBilledOverage = 0;
+  billing.apiCallsIncluded = entitlements.includedApiCalls;
+  billing.cycleResetKey = boundaryKey;
 }

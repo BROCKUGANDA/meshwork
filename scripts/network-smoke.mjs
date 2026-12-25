@@ -23,6 +23,7 @@ const MOCK_BASE = `http://127.0.0.1:${MOCK_PORT}`;
 
 let passed = 0;
 let sessionCookie = '';
+let csrfToken = '';
 const failures = [];
 const check = (cond, label, detail = '') => {
   if (cond) {
@@ -142,11 +143,13 @@ await new Promise((resolve) => mockServer.listen(MOCK_PORT, '127.0.0.1', resolve
 // ---------- api helper ----------
 async function api(path, { method = 'GET', body, headers = {} } = {}) {
   const useCookie = sessionCookie && !headers['X-API-Key'] && !headers['x-api-key'];
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(method).toUpperCase());
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers: {
       ...(body !== undefined && !headers['Content-Type'] ? { 'Content-Type': 'application/json' } : {}),
-      ...(useCookie ? { Cookie: sessionCookie } : {}),
+      ...(useCookie ? { Cookie: csrfToken ? `${sessionCookie}; csrf_token=${csrfToken}` : sessionCookie } : {}),
+      ...(mutating && useCookie && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
       ...headers,
     },
     body: body !== undefined ? (typeof body === 'string' ? body : JSON.stringify(body)) : undefined,
@@ -155,6 +158,8 @@ async function api(path, { method = 'GET', body, headers = {} } = {}) {
   for (const raw of setCookies) {
     const m = raw.match(/mw_session=([^;]+)/);
     if (m && m[1]) sessionCookie = `mw_session=${m[1]}`;
+    const c = raw.match(/csrf_token=([^;]+)/);
+    if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
   }
   const text = await res.text();
   let parsed = null;

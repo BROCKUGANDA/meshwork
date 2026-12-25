@@ -1461,14 +1461,17 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Provide valid member name, email, and role.', 'VALIDATION_ERROR');
     const state = loadState();
-    if (!orgPlanHasFeature(state, 'ssoRbac')) {
-      return sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
-    }
+    // Seat capacity is checked before the plan-feature gate so a full team
+    // reports the seat-limit wording tied to this action instead of a generic
+    // plan-upgrade sentence.
     try {
       assertSeatAvailable(state);
     } catch (err) {
       if (err instanceof QuotaExceededError) return sendQuotaError(res, err, 'SEAT_LIMIT');
       throw err;
+    }
+    if (!orgPlanHasFeature(state, 'ssoRbac')) {
+      return sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
     }
     const member = {
       id: `mem-${crypto.randomBytes(3).toString('hex')}`,

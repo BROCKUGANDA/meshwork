@@ -17,6 +17,7 @@ const stamp = Date.now().toString(36).toUpperCase();
 
 let passed = 0;
 let sessionCookie = '';
+let csrfToken = '';
 const failures = [];
 
 function check(condition, label, detail = '') {
@@ -33,9 +34,12 @@ async function api(path, options = {}, extraHeaders = {}) {
   const headerKeys = Object.keys(extraHeaders).map((k) => k.toLowerCase());
   const explicitCookie = headerKeys.includes('cookie');
   const isApiKeyCall = headerKeys.includes('x-api-key') || /^Bearer\s+mw_/i.test(extraHeaders.Authorization || extraHeaders.authorization || '');
+  const method = String(options.method || 'GET').toUpperCase();
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
   const headers = {
     ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-    ...(sessionCookie && !explicitCookie && !isApiKeyCall ? { Cookie: sessionCookie } : {}),
+    ...(sessionCookie && !explicitCookie && !isApiKeyCall ? { Cookie: csrfToken ? `${sessionCookie}; csrf_token=${csrfToken}` : sessionCookie } : {}),
+    ...(mutating && sessionCookie && !explicitCookie && !isApiKeyCall && csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
     ...extraHeaders,
   };
   const res = await fetch(`${BASE}${path}`, {
@@ -52,6 +56,9 @@ async function api(path, options = {}, extraHeaders = {}) {
     const m = raw.match(/mw_session=([^;]+)/);
     if (m && m[1]) sessionCookie = `mw_session=${m[1]}`;
     else if (/^mw_session=;/.test(raw)) sessionCookie = '';
+    const c = raw.match(/csrf_token=([^;]+)/);
+    if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
+    else if (/^csrf_token=;/.test(raw)) csrfToken = '';
   }
   const text = await res.text();
   let body = null;

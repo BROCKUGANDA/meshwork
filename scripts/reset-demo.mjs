@@ -33,9 +33,18 @@ if (!cookie) {
   console.error('Demo login did not return a mw_session cookie.');
   process.exit(1);
 }
+let csrfToken = '';
+{
+  const warm = await fetch(`${BASE}/api/v1/state`, { headers: { Cookie: cookie } });
+  const warmCookies = typeof warm.headers.getSetCookie === 'function' ? warm.headers.getSetCookie() : [];
+  for (const raw of warmCookies) {
+    const c = raw.match(/csrf_token=([^;]+)/);
+    if (c && c[1]) csrfToken = decodeURIComponent(c[1]);
+  }
+}
 const reset = await fetch(`${BASE}/api/v1/admin/reset-demo`, {
   method: 'POST',
-  headers: { 'Content-Type': 'application/json', Cookie: cookie },
+  headers: { 'Content-Type': 'application/json', Cookie: csrfToken ? `${cookie}; csrf_token=${csrfToken}` : cookie, ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}) },
   body: '{}',
 });
 const resetBody = await reset.json().catch(() => ({}));
