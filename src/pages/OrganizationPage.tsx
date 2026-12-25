@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Download, Trash2, UserPlus } from 'lucide-react';
 import type { AgentProtocol, AuditEvent, MarketplaceState, NotificationPrefs } from '../domain/types';
 import {
@@ -62,6 +62,11 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteFieldErrors, setInviteFieldErrors] = useState<FieldErrors>({});
   const [govFieldErrors, setGovFieldErrors] = useState<FieldErrors>({});
+
+  // In-flight submit flag outside React state: React batches setInviteBusy(true)
+  // until the tick flushes, so two clicks inside one tick would both read the
+  // stale inviteBusy false. The ref flips synchronously before the fetch.
+  const inviteSubmittingRef = useRef(false);
 
   // Audit trail paging: server-side windows while /api/v1/audit answers, the
   // plain client slice (auditLimit) as fallback when it does not.
@@ -186,7 +191,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
 
   const handleInviteMember = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (inviteBusy) return;
+    if (inviteBusy || inviteSubmittingRef.current) return;
     const inviteErrors = validateFields(inviteSchema, {
       name: inviteName.trim(),
       email: inviteEmail.trim(),
@@ -199,6 +204,14 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
     }
     setInviteFieldErrors({});
     setInviteBusy(true);
+    // Double-submit guard: checked again right before the fetch (React state is
+    // stale inside one tick) and flipped synchronously so a second click in the
+    // same tick cannot pass it.
+    if (inviteSubmittingRef.current) {
+      setInviteBusy(false);
+      return;
+    }
+    inviteSubmittingRef.current = true;
     try {
       await apiRequest('/api/v1/organization/members', {
         method: 'POST',
@@ -220,6 +233,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
     } catch (err) {
       onToast(friendlyError(err, 'Invite failed'), 'error');
     } finally {
+      inviteSubmittingRef.current = false;
       setInviteBusy(false);
     }
   };
@@ -258,7 +272,14 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
             <MwButton
               variant="secondary"
               size="sm"
-              onClick={() => downloadExportFile('audit', 'csv')}
+              onClick={async () => {
+                try {
+                  await downloadExportFile('audit', 'csv');
+                  onToast('Downloaded audit CSV.');
+                } catch (err) {
+                  onToast(friendlyError(err, 'Export failed'), 'error');
+                }
+              }}
             >
               <Download className="w-3.5 h-3.5" />
               Export Audit CSV
@@ -663,8 +684,8 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
             {inviteFieldErrors.approvalLimitUsd && <p className="mt-1 text-[10px] text-[var(--mw-color-danger)]">{inviteFieldErrors.approvalLimitUsd}</p>}
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <MwButton type="button" variant="ghost" onClick={() => setInviteOpen(false)} disabled={inviteBusy}>Cancel</MwButton>
-            <MwButton type="submit" variant="primary" disabled={inviteBusy}>
+            <MwButton type="button" variant="ghost" onClick={() => setInviteOpen(false)} disabled={inviteBusy || inviteSubmittingRef.current}>Cancel</MwButton>
+            <MwButton type="submit" variant="primary" disabled={inviteBusy || inviteSubmittingRef.current}>
               {inviteBusy ? 'Inviting…' : 'Send Invite'}
             </MwButton>
           </div>

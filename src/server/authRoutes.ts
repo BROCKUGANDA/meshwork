@@ -135,7 +135,9 @@ export function registerAuthRoutes(app: Express, helpers: AuthRouteHelpers): voi
       organizationName: z.string().trim().min(2).max(100),
     });
     const parsed = schema.safeParse(req.body);
-    if (!parsed.success) return sendError(res, 400, parsed.error.issues[0]?.message || 'Invalid registration details.', 'VALIDATION_ERROR');
+    // Zod wording stays server-side: API callers get one friendly sentence per
+    // failed field group, never raw issue text like "Too small: expected string...".
+    if (!parsed.success) return sendError(res, 400, 'Please check the registration details.', 'VALIDATION_ERROR');
     try {
       const result = await registerAccount({ ...parsed.data, userAgent: req.header('user-agent') });
       setSessionCookie(res, result.token, result.expiresAt);

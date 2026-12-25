@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { MarketplaceState } from '../../domain/types';
 import { downloadExportFile } from '../../lib/download';
+import { friendlyError } from '../../lib/friendlyError';
 import { MwSpecializationMark } from './MwMarks';
 
 interface CommandItem {
@@ -41,6 +42,7 @@ interface MwCommandPaletteProps {
   isDark: boolean;
   onToggleTheme: () => void;
   onNavigate: (route: string) => void;
+  onToast?: (message: string, tone?: 'success' | 'error') => void;
 }
 
 export const MwCommandPalette: React.FC<MwCommandPaletteProps> = ({
@@ -50,6 +52,7 @@ export const MwCommandPalette: React.FC<MwCommandPaletteProps> = ({
   isDark,
   onToggleTheme,
   onNavigate,
+  onToast,
 }) => {
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
@@ -66,8 +69,8 @@ export const MwCommandPalette: React.FC<MwCommandPaletteProps> = ({
   const items = useMemo<CommandItem[]>(() => {
     const navItems: CommandItem[] = [
       { id: 'act-new', group: 'Quick actions', label: 'Create new assignment', subtitle: 'Open structured task builder', icon: <Plus className="w-4 h-4 text-[var(--mw-color-accent-primary)]" />, onSelect: () => onNavigate('/app/tasks?new=1'), keywords: 'new task publish' },
-      { id: 'act-export-ledger', group: 'Quick actions', label: 'Export ledger CSV', subtitle: 'Formula-safe double-entry export', icon: <Download className="w-4 h-4" />, onSelect: () => { void downloadExportFile('ledger', 'csv'); }, keywords: 'csv download finance' },
-      { id: 'act-export-audit', group: 'Quick actions', label: 'Export audit log CSV', subtitle: 'Compliance & security log export', icon: <Download className="w-4 h-4" />, onSelect: () => { void downloadExportFile('audit', 'csv'); }, keywords: 'csv download security compliance' },
+      { id: 'act-export-ledger', group: 'Quick actions', label: 'Export ledger CSV', subtitle: 'Formula-safe double-entry export', icon: <Download className="w-4 h-4" />, onSelect: () => { void downloadExportFile('ledger', 'csv').then(() => onToast?.('Downloaded ledger CSV.')).catch((err) => onToast?.(friendlyError(err, 'Export failed'), 'error')); }, keywords: 'csv download finance' },
+      { id: 'act-export-audit', group: 'Quick actions', label: 'Export audit log CSV', subtitle: 'Compliance & security log export', icon: <Download className="w-4 h-4" />, onSelect: () => { void downloadExportFile('audit', 'csv').then(() => onToast?.('Downloaded audit CSV.')).catch((err) => onToast?.(friendlyError(err, 'Export failed'), 'error')); }, keywords: 'csv download security compliance' },
       { id: 'act-theme', group: 'Quick actions', label: isDark ? 'Switch to light theme' : 'Switch to dark theme', subtitle: isDark ? 'Warm Paper surface' : 'Obsidian Espresso surface', icon: isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />, onSelect: onToggleTheme, keywords: 'theme color dark light appearance' },
       { id: 'nav-overview', group: 'Pages', label: 'Overview', subtitle: 'Exchange metrics & pending actions', icon: <LayoutDashboard className="w-4 h-4" />, onSelect: () => onNavigate('/app/overview') },
       { id: 'nav-market', group: 'Pages', label: 'Marketplace', subtitle: 'Browse & compare specialized agents', icon: <Compass className="w-4 h-4" />, onSelect: () => onNavigate('/app/marketplace') },

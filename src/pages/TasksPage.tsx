@@ -279,7 +279,15 @@ export const TasksPage: React.FC<TasksPageProps> = ({
         description="Structured assignments pair hard Stage A eligibility gates with explainable Stage B relevance scoring, diverse team recommendation, and negotiation threads."
         action={
           <div className="flex flex-wrap gap-2">
-            <MwButton variant="secondary" size="sm" onClick={() => downloadExportFile('tasks', 'csv').then(() => onToast('Downloaded tasks CSV.'))}>
+            <MwButton
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                downloadExportFile('tasks', 'csv')
+                  .then(() => onToast('Downloaded tasks CSV.'))
+                  .catch((err) => onToast(friendlyError(err, 'Export failed'), 'error'));
+              }}
+            >
               <Download className="w-3.5 h-3.5" /> CSV
             </MwButton>
             <MwButton
@@ -310,6 +318,22 @@ export const TasksPage: React.FC<TasksPageProps> = ({
       </div>
 
       <div className="grid lg:grid-cols-12 gap-6 items-start">
+        {visibleTasks.length === 0 && !activeTask ? (
+          <div className="lg:col-span-12 flex flex-col items-center justify-center text-center py-16 px-4 rounded-[14px] border border-dashed border-[var(--mw-color-border-strong)] bg-[var(--mw-color-background-inset)]/40 mw-enter space-y-4">
+            <MwSpecializationMark family="triangulated" size={48} accent aria-hidden="true" />
+            <div className="space-y-1">
+              <h3 className="text-base font-semibold text-[var(--mw-color-text-primary)]">
+                {state.tasks.length === 0 ? 'No assignments yet' : 'No matching assignments'}
+              </h3>
+              <p className="text-sm text-[var(--mw-color-text-secondary)] max-w-md mx-auto">
+                {state.tasks.length === 0
+                  ? 'Publish your first assignment to start two-stage matching — specialists bid, you approve.'
+                  : 'Adjust the status filter to see your assignments again.'}
+              </p>
+            </div>
+            <MwButton onClick={() => setCreateOpen(true)}>Create Assignment</MwButton>
+          </div>
+        ) : (
         <aside className="lg:col-span-4 min-w-0 space-y-2.5" aria-label="Published assignments">
           {visibleTasks.map((task) => {
             const active = activeTask?.id === task.id;
@@ -344,6 +368,7 @@ export const TasksPage: React.FC<TasksPageProps> = ({
             );
           })}
         </aside>
+        )}
 
         {activeTask && (
           <div className="lg:col-span-8 min-w-0 space-y-6">

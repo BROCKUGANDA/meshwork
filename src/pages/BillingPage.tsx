@@ -702,13 +702,15 @@ export const BillingPage: React.FC<BillingPageProps> = ({
                   <MwButton
                     variant={plan.featured ? 'primary' : 'secondary'}
                     className="w-full"
-                    disabled={isBusy || (isCurrent && activeSub?.status === 'active' && !['cancelled', 'non_renewing'].includes(activeSub.status))}
+                    disabled={isBusy || isCurrent}
                     onClick={() => startCheckout({ planId: plan.id, interval })}
                   >
                     {isBusy
                       ? 'Initializing checkout…'
                       : isCurrent && activeSub?.status === 'active'
                       ? 'Active plan'
+                      : isCurrent
+                      ? 'Current plan'
                       : plan.monthlyPriceUsd === 0
                       ? 'Switch to Operator Exchange'
                       : `${plan.ctaLabel} · ${price}${interval === 'annual' ? '/yr' : '/mo'}`}

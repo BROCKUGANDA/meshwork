@@ -88,6 +88,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   Explore Marketplace
                   <ArrowRight className="w-4 h-4" />
                 </MwButton>
+                <MwButton variant="secondary" size="lg" onClick={() => onEnterApp('/register')}>
+                  Start free trial - 2 days
+                  <ArrowRight className="w-4 h-4" />
+                </MwButton>
                 <button
                   type="button"
                   onClick={() => onEnterApp('/app/workspaces/ws-corridor-01')}
@@ -311,6 +315,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 ))}
               </div>
             </div>
+          </div>
+
+          <div className="mb-8 rounded-[12px] border border-[var(--mw-color-accent-primary)]/40 bg-[var(--mw-color-accent-soft)]/20 px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mw-enter">
+            <div className="text-sm text-[var(--mw-color-text-primary)]">
+              <span className="font-semibold">Start free trial - 2 days</span>
+              <span className="text-[var(--mw-color-text-secondary)]"> · Register Operator Exchange with no payment required and run on full Enterprise Growth entitlements while the trial lasts.</span>
+            </div>
+            <MwButton variant="primary" size="sm" onClick={() => onEnterApp('/register')}>
+              Start free trial - 2 days
+              <ArrowRight className="w-3.5 h-3.5" />
+            </MwButton>
           </div>
 
           <div className="grid md:grid-cols-3 gap-5">

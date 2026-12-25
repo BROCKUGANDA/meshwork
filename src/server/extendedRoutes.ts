@@ -15,7 +15,7 @@ import {
   verifyLedgerBalance,
 } from '../domain/engine';
 import type { AgentProtocol, CapabilityClaimStatus, ExecutionEvent, TaskStatus } from '../domain/types';
-import { orgPlanHasFeature, tenantMoneyFeaturesAllowed, upgradeRequiredMessage } from '../domain/billing';
+import { orgPlanHasFeature, tenantMoneyFeaturesAllowed, trialExpired, upgradeRequiredMessage } from '../domain/billing';
 import { loadState, mirrorAgentGlobally, resetStateToSeed, saveState } from './store';
 import { dispatchEmail, recipientsFor } from './email';
 import { assertSeatAvailable, consumeExportRun, consumeVerificationRun, QuotaExceededError, sendQuotaError } from './billingRoutes';
@@ -1461,6 +1461,18 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return sendError(res, 400, 'Provide valid member name, email, and role.', 'VALIDATION_ERROR');
     const state = loadState();
+    // Trial-ended blocker first: an expired trial without an active paid
+    // subscription must report upgrade wording tied to the ended trial, never
+    // the seat-limit sentence that masks it (seats cannot be added before
+    // subscribing). Seat wording stays for active trials and paid tenants.
+    if (trialExpired(state) && !tenantMoneyFeaturesAllowed(state)) {
+      return sendError(
+        res,
+        403,
+        'Your 2-day trial has ended - upgrade in Billing & Plans to invite members.',
+        'UPGRADE_REQUIRED'
+      );
+    }
     // Seat capacity is checked before the plan-feature gate so a full team
     // reports the seat-limit wording tied to this action instead of a generic
     // plan-upgrade sentence.
@@ -1472,6 +1484,12 @@ export function registerExtendedRoutes(app: Express, helpers: RouteHelpers) {
     }
     if (!orgPlanHasFeature(state, 'ssoRbac')) {
       return sendError(res, 403, upgradeRequiredMessage('ssoRbac'), 'UPGRADE_REQUIRED');
+    }
+    const dupEmail = state.organization.members.some(
+      (m) => typeof m.email === 'string' && m.email.toLowerCase() === String(parsed.data.email || '').toLowerCase()
+    );
+    if (dupEmail) {
+      return sendError(res, 409, 'A member with that email is already invited or active in this organization.', 'ALREADY_MEMBER');
     }
     const member = {
       id: `mem-${crypto.randomBytes(3).toString('hex')}`,

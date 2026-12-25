@@ -192,7 +192,15 @@ export const PaymentsPage: React.FC<PaymentsPageProps> = ({
                 Billing &amp; Plans
               </MwButton>
             )}
-            <MwButton variant="secondary" size="sm" onClick={() => downloadExportFile('ledger', 'csv').then(() => onToast('Downloaded ledger CSV.'))}>
+            <MwButton
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                downloadExportFile('ledger', 'csv')
+                  .then(() => onToast('Downloaded ledger CSV.'))
+                  .catch((err) => onToast(friendlyError(err, 'Export failed'), 'error'));
+              }}
+            >
               <Download className="w-3.5 h-3.5" /> CSV
             </MwButton>
             <MwButton variant="secondary" size="sm" onClick={() => setPayoutOpen(true)}>

@@ -938,7 +938,7 @@ function AppRoot({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden p-2 -ml-2 rounded-[8px] text-[var(--mw-color-text-secondary)] hover:bg-[var(--mw-color-background-elevated)]"
+              className="lg:hidden p-2 -ml-2 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-[8px] text-[var(--mw-color-text-secondary)] hover:bg-[var(--mw-color-background-elevated)]"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -962,7 +962,7 @@ function AppRoot({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
               type="button"
               onClick={() => setCmdOpen(true)}
               aria-label="Open quick command palette"
-              className="mw-press h-[34px] px-2.5 sm:px-3 rounded-[8px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] text-[var(--mw-color-text-muted)] hover:text-[var(--mw-color-text-primary)] hover:border-[var(--mw-color-border-strong)] transition-colors inline-flex items-center gap-2 text-xs"
+              className="mw-press min-w-[44px] min-h-[44px] px-2.5 sm:px-3 rounded-[8px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] text-[var(--mw-color-text-muted)] hover:text-[var(--mw-color-text-primary)] hover:border-[var(--mw-color-border-strong)] transition-colors inline-flex items-center justify-center gap-2 text-xs"
             >
               <Search className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden md:inline whitespace-nowrap">Jump to…</span>
@@ -973,7 +973,7 @@ function AppRoot({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
               type="button"
               onClick={() => setIsDark((d) => !d)}
               aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="mw-press p-2 rounded-[8px] border border-[var(--mw-color-border-subtle)] text-[var(--mw-color-text-secondary)] hover:text-[var(--mw-color-text-primary)] hover:bg-[var(--mw-color-background-elevated)] transition-colors"
+              className="mw-press p-2 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-[8px] border border-[var(--mw-color-border-subtle)] text-[var(--mw-color-text-secondary)] hover:text-[var(--mw-color-text-primary)] hover:bg-[var(--mw-color-background-elevated)] transition-colors"
             >
               {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -982,12 +982,12 @@ function AppRoot({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
               type="button"
               onClick={() => setNotifOpen((o) => !o)}
               aria-label={`Notifications (${unreadCount} unread)`}
-              className="mw-press relative p-2 rounded-[8px] border border-[var(--mw-color-border-subtle)] text-[var(--mw-color-text-secondary)] hover:text-[var(--mw-color-text-primary)] hover:bg-[var(--mw-color-background-elevated)] transition-colors"
+              className="mw-press relative p-2 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-[8px] border border-[var(--mw-color-border-subtle)] text-[var(--mw-color-text-secondary)] hover:text-[var(--mw-color-text-primary)] hover:bg-[var(--mw-color-background-elevated)] transition-colors"
             >
               <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-[10px] font-bold flex items-center justify-center tabular-nums">
-                  {unreadCount}
+                <span className="absolute top-0 right-0 min-w-[16px] h-[16px] max-w-[20px] px-1 rounded-full bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-[10px] font-bold flex items-center justify-center tabular-nums overflow-hidden text-ellipsis whitespace-nowrap">
+                  {unreadCount > 99 ? '99+' : unreadCount}
                 </span>
               )}
             </button>
@@ -1082,6 +1082,7 @@ function AppRoot({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
         isDark={isDark}
         onToggleTheme={() => setIsDark((d) => !d)}
         onNavigate={navigate}
+        onToast={showToast}
       />
 
       {/* Transient Feedback Toast */}
