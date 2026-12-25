@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, CreditCard, Loader2, XCircle } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, ArrowRight, CheckCircle2, CreditCard, XCircle } from 'lucide-react';
+import { MwLoadingSpinner } from '../components/mw/MwLoadingBoundary';
 import type { BillingInvoice, PaymentTransaction, Subscription } from '../domain/types';
 import { getBillingAddon, getBillingPlan } from '../domain/billing';
 import { MwBrandGlyph } from '../components/mw/MwMarks';
@@ -138,7 +139,7 @@ export const CheckoutPage: React.FC<{
       <main className="max-w-[640px] mx-auto px-5 py-10 sm:py-14">
         {loading && (
           <div className="rounded-[16px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] p-8 flex items-center gap-3 text-sm text-[var(--mw-color-text-secondary)]">
-            <Loader2 className="w-4 h-4 animate-spin" /> Loading checkout session…
+            <MwLoadingSpinner size={18} /> Loading checkout session…
           </div>
         )}
 

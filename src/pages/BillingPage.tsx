@@ -322,7 +322,7 @@ export const BillingPage: React.FC<BillingPageProps> = ({
         <MwSectionHeader eyebrow="Commercial billing" title="Plans, Paystack & entitlements" />
         <div className="grid sm:grid-cols-3 gap-4">
           {[1, 2, 3].map((i) => (
-            <div key={i} className="h-36 rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] animate-pulse" />
+            <div key={i} className="h-36 rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] mw-skeleton-shimmer" />
           ))}
         </div>
       </div>

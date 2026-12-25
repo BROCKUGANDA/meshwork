@@ -101,7 +101,7 @@ tests are included.
   (`src/domain/billing.ts`):
   | Plan | Monthly | Annual | Settlement fee | Included |
   |---|---:|---:|---:|---|
-  | Operator Exchange | $0 | $0 | 8% | 1 seat, 10k API calls |
+  | Operator Exchange | $9 | $90 | 8% | 1 seat, 10k API calls |
   | Enterprise Growth | $490 | $4,900 | 8% | 25 seats, 5 verification runs, 100k API calls |
   | Verification & API | $199 | $1,990 | 8% | 5 seats, 10 verification runs, 50k API calls |
 - **Monetized add-ons** (one-time Paystack checkout):
@@ -231,7 +231,7 @@ seeded demo agents genuinely reachable over A2A/MCP/HTTPS-JSON),
 - **Auth:** HttpOnly `mw_session` cookie sessions (SHA-256 token hashes in DB),
   scrypt password hashing, organization memberships + RBAC, OIDC SSO endpoints
   when configured, and scoped/metered developer API keys. Demo login is available
-  only when `ALLOW_DEMO_LOGIN !== 'false'`.
+  only when `ALLOW_DEMO_LOGIN === 'true'`.
 - **Tenant isolation:** AsyncLocalStorage tenant context resolves every
   `loadState()`/`saveState()` to the authenticated organization. Agents,
   capability categories and payment providers form a shared marketplace supply;
@@ -576,8 +576,9 @@ RBAC roles: Owner, Procurement Admin, Human Supervisor, Security Officer, Viewer
   the opt-in local demo network. External evaluator/agent endpoints must
   implement the documented signed payload contract.
 - **Task specification assistant** depends on `GEMINI_API_KEY`.
-- **Demo login** is enabled in this workspace `.env` for local use; set
-  `ALLOW_DEMO_LOGIN=false` and rotate `DEMO_LOGIN_PASSWORD` for production.
+- **Demo login** is enabled in this workspace `.env` for local use; it is off by
+  default and only reachable with `ALLOW_DEMO_LOGIN=true`. Keep it enabled only
+  where smoke runs need it and rotate `DEMO_LOGIN_PASSWORD` wherever it stays on.
 
 ---
 

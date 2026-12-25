@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Download, Trash2, UserPlus } from 'lucide-react';
-import type { AgentProtocol, MarketplaceState, NotificationPrefs } from '../domain/types';
+import type { AgentProtocol, AuditEvent, MarketplaceState, NotificationPrefs } from '../domain/types';
 import {
   MwButton,
   MwModal,
@@ -52,11 +52,37 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
 
   const [limitDrafts, setLimitDrafts] = useState<Record<string, number>>({});
   const [auditLimit, setAuditLimit] = useState(15);
+  // Server-side paging for the audit trail: appended rows plus the server total
+  // while the /api/v1/audit route answers; the client slice takes over on fallback.
+  const [auditRows, setAuditRows] = useState<AuditEvent[]>(() => state.auditLog.slice(0, 15));
+  const [auditTotal, setAuditTotal] = useState(state.auditLog.length);
+  const [auditViaServer, setAuditViaServer] = useState(true);
 
   const [policyBusy, setPolicyBusy] = useState(false);
   const [inviteBusy, setInviteBusy] = useState(false);
   const [inviteFieldErrors, setInviteFieldErrors] = useState<FieldErrors>({});
   const [govFieldErrors, setGovFieldErrors] = useState<FieldErrors>({});
+
+  // Audit trail paging: server-side windows while /api/v1/audit answers, the
+  // plain client slice (auditLimit) as fallback when it does not.
+  const auditPageRows = auditViaServer ? auditRows : state.auditLog.slice(0, auditLimit);
+  const auditPageShown = auditViaServer ? Math.min(auditRows.length, auditTotal) : Math.min(auditLimit, state.auditLog.length);
+  const auditPageTotal = auditViaServer ? auditTotal : state.auditLog.length;
+
+  const fetchAuditPage = async (offset: number, limit: number) =>
+    apiRequest<{ rows: AuditEvent[]; total: number; hasMore: boolean }>(
+      `/api/v1/audit?limit=${limit}&offset=${offset}`
+    );
+
+  const onAuditPage = (rows: unknown[], total: number) => {
+    setAuditRows((prev) => [...prev, ...(rows as AuditEvent[])]);
+    setAuditTotal(typeof total === 'number' && Number.isFinite(total) ? total : state.auditLog.length);
+  };
+
+  const handleAuditShowMore = () => {
+    setAuditViaServer(false);
+    setAuditLimit((l) => l + 15);
+  };
 
   const clearGovFieldError = (path: string) => {
     setGovFieldErrors((prev) => {
@@ -517,7 +543,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
         <div className="px-5 sm:px-6 py-4 border-b border-[var(--mw-color-border-subtle)] flex items-center justify-between gap-3">
           <h3 className="text-base font-semibold text-[var(--mw-color-text-primary)]">Immutable audit trail</h3>
           <span className="text-xs text-[var(--mw-color-text-muted)] tabular-nums">
-            Showing {Math.min(auditLimit, state.auditLog.length)} of {state.auditLog.length}
+            Showing {auditPageShown} of {auditPageTotal}
           </span>
         </div>
         <div className="overflow-x-auto">
@@ -532,7 +558,7 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.auditLog.slice(0, auditLimit).map((a) => (
+              {auditPageRows.map((a) => (
                 <tr key={a.id}>
                   <td className="py-3 px-6 font-mono-tech text-[var(--mw-color-text-primary)] whitespace-nowrap">{a.action}</td>
                   <td className="py-3 px-4 text-[var(--mw-color-text-secondary)] whitespace-nowrap">{a.actor}</td>
@@ -549,11 +575,16 @@ export const OrganizationPage: React.FC<OrganizationPageProps> = ({
           </table>
         </div>
         <MwLoadMore
-          shown={Math.min(auditLimit, state.auditLog.length)}
-          total={state.auditLog.length}
+          shown={auditViaServer ? auditRows.length : Math.min(auditLimit, state.auditLog.length)}
+          total={auditPageTotal}
           step={15}
-          onShowMore={() => setAuditLimit((l) => l + 15)}
+          onShowMore={handleAuditShowMore}
           label="Show older audit rows"
+          serverPage={
+            auditViaServer
+              ? { fetchPage: fetchAuditPage, onPage: onAuditPage }
+              : undefined
+          }
         />
       </section>
 

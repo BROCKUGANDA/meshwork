@@ -2164,6 +2164,7 @@ app.patch('/api/v1/disputes/:id', async (req, res) => {
 
 // ---------- Developers ----------
 const API_KEY_SCOPES = [
+  'verification:read',
   'search:read',
   'search:write',
   'agents:read',
@@ -2430,6 +2431,66 @@ app.get('/api/v1/operations/jobs', async (req, res) => {
   }
 });
 
+// ---------- List pagination for load-more lists ----------
+// Shared window contract for the load-more lists: GET ?limit&offset returns
+// {rows,total,limit,offset,hasMore}. limit defaults to 20, is capped at 100 and
+// clamped below 1 back to 20; offset defaults to 0 and is clamped at 0. Rows
+// are newest first, so offset 0 is the newest page.
+interface PageQuery {
+  limit: number;
+  offset: number;
+}
+
+function parsePageQuery(req: Request): PageQuery {
+  const rawLimit = Number(req.query.limit);
+  const rawOffset = Number(req.query.offset);
+  let limit = 20;
+  if (req.query.limit !== undefined && req.query.limit !== '' && Number.isFinite(rawLimit)) {
+    limit = rawLimit < 1 ? 20 : rawLimit > 100 ? 100 : Math.floor(rawLimit);
+  }
+  let offset = 0;
+  if (req.query.offset !== undefined && req.query.offset !== '' && Number.isFinite(rawOffset)) {
+    offset = rawOffset < 0 ? 0 : Math.floor(rawOffset);
+  }
+  return { limit, offset };
+}
+
+function pageWindow<T>(items: T[], q: PageQuery) {
+  const rows = items.slice(q.offset, q.offset + q.limit);
+  const total = items.length;
+  return {
+    rows,
+    total,
+    limit: q.limit,
+    offset: q.offset,
+    hasMore: q.offset + rows.length < total,
+  };
+}
+
+app.get('/api/v1/audit', async (req: Request, res: Response) => {
+  try {
+    res.json(pageWindow(loadState().auditLog, parsePageQuery(req)));
+  } catch (err) {
+    sendError(res, 500, err instanceof Error ? err.message : 'Unable to page the audit trail.', 'AUDIT_PAGE_ERROR');
+  }
+});
+
+app.get('/api/v1/webhooks/deliveries', async (req: Request, res: Response) => {
+  try {
+    res.json(pageWindow(loadState().webhookDeliveries, parsePageQuery(req)));
+  } catch (err) {
+    sendError(res, 500, err instanceof Error ? err.message : 'Unable to page webhook deliveries.', 'WEBHOOK_DELIVERIES_PAGE_ERROR');
+  }
+});
+
+app.get('/api/v1/verification/evalruns', async (req: Request, res: Response) => {
+  try {
+    res.json(pageWindow(loadState().evalRuns, parsePageQuery(req)));
+  } catch (err) {
+    sendError(res, 500, err instanceof Error ? err.message : 'Unable to page eval runs.', 'EVALRUNS_PAGE_ERROR');
+  }
+});
+
 // ---------- Server-side rendering for public marketing pages ----------
 // SEO/AEO crawlers receive fully rendered HTML for the public landing routes;
 // every other user agent (and every other route) keeps the unchanged SPA shell.
@@ -2451,7 +2512,7 @@ function ssrShellFile(): string | null {
   return null;
 }
 
-async function renderLandingPage(): Promise<string | null> {
+async function renderLandingPage(): Promise<{ html: string | null; data: { metrics: unknown; categories: unknown[] } | null }> {
   try {
     const { renderToString } = await import('react-dom/server');
     const { createElement } = await import('react');
@@ -2461,27 +2522,38 @@ async function renderLandingPage(): Promise<string | null> {
     const global = getGlobalMarketplace();
     const states = listTenantStates();
     const categories = global?.categories || states[0]?.state.categories || [];
+    const metrics = buildPublicMetrics();
     const html = renderToString(
       createElement(LandingPage, {
-        metrics: buildPublicMetrics(),
+        metrics,
         categories,
         onEnterApp: () => {},
       })
     );
-    return html;
+    return { html, data: { metrics, categories } };
   } catch (err) {
     console.error('[ssr] landing render failed:', err instanceof Error ? err.message : String(err));
-    return null;
+    return { html: null, data: null };
   }
 }
 
-function wrapSsrShell(shell: string, rendered: string): string {
+function wrapSsrShell(shell: string, rendered: string, ssrData: unknown): string {
   const injected = `<div id="root">${rendered}</div>`;
   const withWhitespace = /<div id="root">\s*<\/div>/;
-  if (withWhitespace.test(shell)) return shell.replace(withWhitespace, () => injected);
-  const marker = '<div id="root"></div>';
-  if (shell.includes(marker)) return shell.replace(marker, injected);
-  return shell;
+  let out = shell;
+  if (withWhitespace.test(out)) out = out.replace(withWhitespace, () => injected);
+  else {
+    const marker = '<div id="root"></div>';
+    if (out.includes(marker)) out = out.replace(marker, injected);
+    else return out;
+  }
+  // Serialize the SSR props next to the root so the client hydrates the exact
+  // server tree instead of re-rendering from scratch over it.
+  const safeJson = JSON.stringify(ssrData ?? null).replace(/</g, '\\u003c');
+  const dataScript = `<script>window.__MESHWORK_SSR__ = ${safeJson};</script>`;
+  const moduleMarker = '<script type="module"';
+  if (out.includes(moduleMarker)) return out.replace(moduleMarker, `${dataScript}${moduleMarker}`);
+  return out.replace('</body>', `${dataScript}</body>`);
 }
 
 for (const route of SSR_ROUTES) {
@@ -2491,10 +2563,10 @@ for (const route of SSR_ROUTES) {
       const shellFile = ssrShellFile();
       if (!shellFile) return next();
       const rendered = await renderLandingPage();
-      if (rendered === null) return next();
+      if (rendered.html === null) return next();
       const shell = fs.readFileSync(shellFile, 'utf8');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.send(wrapSsrShell(shell, rendered));
+      res.send(wrapSsrShell(shell, rendered.html, rendered.data));
     } catch (err) {
       console.error('[ssr] route failed:', err instanceof Error ? err.message : String(err));
       next();

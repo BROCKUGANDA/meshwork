@@ -33,6 +33,8 @@ import {
 import { dispatchEmail, getAppUrl } from './email';
 import {
   effectivePlanEntitlements,
+  isEntryPlan,
+  planIdFromOrgPlan,
   subscriptionKeepsAccess,
   trialActive,
   trialExpired,
@@ -1546,7 +1548,11 @@ export function trialAccessGate(req: Request, res: Response, next: NextFunction)
     const hasCollaboration =
       entitlements.features.some((f) => f.toLowerCase().includes('collaborative workspace'));
     const isCollaborationRoute = path.startsWith('/api/v1/workspaces');
-    if (entitlements.monthlyPriceUsd === 0) {
+    // Free-tier fallback: Operator Exchange is the entry plan even though it is
+    // paid now, so an expired trial that fell back to it keeps read-only/app
+    // access without demanding payment immediately (R9); only live collaboration
+    // writes stay gated per plan entitlements.
+    if (entitlements.monthlyPriceUsd === 0 || isEntryPlan(planIdFromOrgPlan(org.plan))) {
       // Free plan fallback: keep free-tier access, gate live collaboration per entitlements.
       // Read-only workspace views stay reachable so expired trials can see their data.
       if (isCollaborationRoute && !hasCollaboration && req.method !== 'GET') return trialGateDeny(res, traceId);
@@ -1598,7 +1604,8 @@ export function requiredScopeForRequest(method: string, path: string): string | 
   if (p.startsWith('/contracts')) return 'contracts:write';
   if (p.startsWith('/workspaces') || p.startsWith('/delegations')) return m === 'GET' ? 'workspaces:read' : 'workspaces:write';
   if (p.startsWith('/executions') || p.startsWith('/artifacts')) return 'executions:read';
-  if (p.startsWith('/evidence') || p.startsWith('/verification') || p.startsWith('/evaluators') || p.startsWith('/evaluators')) return 'evidence:write';
+  if (p.startsWith('/evidence') || p.startsWith('/evaluators')) return 'evidence:write';
+  if (p.startsWith('/verification')) return m === 'GET' ? 'verification:read' : 'evidence:write';
   if (p.startsWith('/reputation')) return 'reputation:read';
   if (p.startsWith('/payments')) return m === 'GET' ? 'payments:read' : 'payments:write';
   if (p.startsWith('/developers')) return 'developers:admin';

@@ -51,7 +51,9 @@ test('billing catalog matches the public pricing plans and add-ons', () => {
   const operator = BILLING_PLANS.find((p) => p.id === 'operator_exchange')!;
   const growth = BILLING_PLANS.find((p) => p.id === 'enterprise_growth')!;
   const verify = BILLING_PLANS.find((p) => p.id === 'verification_api')!;
-  assert.equal(operator.monthlyPriceUsd, 0);
+  assert.equal(operator.monthlyPriceUsd, 9);
+  assert.equal(operator.annualPriceUsd, 90);
+  assert.equal(operator.paystackPlanEnv, 'PAYSTACK_PLAN_OPERATOR_EXCHANGE');
   assert.equal(growth.monthlyPriceUsd, 490);
   assert.equal(growth.annualPriceUsd, 4900);
   assert.equal(verify.monthlyPriceUsd, 199);

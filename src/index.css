@@ -192,6 +192,52 @@
   animation: mw-pulse-dot 2s ease-in-out infinite;
 }
 
+@keyframes mw-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.mw-loading-spin {
+  animation: mw-loading-spin 1.3s linear infinite;
+}
+
+.mw-loading-mark {
+  animation: mw-pulse-dot 2.4s ease-in-out infinite;
+}
+
+/* Branded skeleton shimmer: chartreuse-tinted wash over theme surface vars */
+@keyframes mw-shimmer-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+.mw-skeleton-shimmer {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+}
+
+.mw-skeleton-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--mw-color-accent-soft) 42%,
+    var(--mw-color-accent-soft) 58%,
+    transparent 100%
+  );
+  animation: mw-shimmer-slide 1.7s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
 @keyframes mw-fade-rise {
   from {
     opacity: 0;
@@ -280,7 +326,10 @@
   .mw-stagger-1,
   .mw-stagger-2,
   .mw-stagger-3,
-  .mw-stagger-4 {
+  .mw-stagger-4,
+  .mw-loading-spin,
+  .mw-loading-mark,
+  .mw-skeleton-shimmer::after {
     animation: none !important;
   }
   * {

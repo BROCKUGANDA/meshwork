@@ -1735,7 +1735,8 @@ export function registerBillingRoutes(app: Express, helpers: BillingRouteHelpers
     const plan = getBillingPlan(planId!);
     if (!plan) return sendError(res, 404, 'Plan not found.', 'NOT_FOUND');
 
-    // Switching to the free plan does not require Paystack.
+    // Only a zero-price plan switches without Paystack; Operator Exchange is
+    // paid ($9/mo) and checks out through Paystack like the other plans.
     if (getPlanAmountUsd(plan, interval) === 0) {
       const existingActive = state.subscriptions.find(
         (s) => s.organizationId === state.organization.id && s.status === 'active' && s.planId === plan.id
@@ -2399,6 +2400,56 @@ function planNameForTransaction(tx: PaymentTransaction): string {
   return getBillingAddon(tx.addonId || '')?.name || 'Add-on';
 }
 
+/**
+ * Resolve the Paystack plan code for one plan + interval before checkout:
+ * interval-specific env code first (PAYSTACK_PLAN_<PLAN>_MONTHLY / _ANNUAL,
+ * unsuffixed monthly fallback), then the live-mode cache, else create the
+ * interval plan with POST /plan and cache the code in state. Throws
+ * PaystackApiError when plan creation fails; the caller fails checkout.
+ */
+async function getPaystackPlanCode(
+  state: MarketplaceState,
+  params: {
+    plan: BillingPlan;
+    interval: BillingInterval;
+    currency: string;
+    amountSubunit: number;
+    now: string;
+  }
+): Promise<string | undefined> {
+  const { plan, interval, currency, amountSubunit, now } = params;
+  // Plan codes are interval-specific because Paystack overrides the
+  // transaction amount with the plan's amount. Env convention:
+  // PAYSTACK_PLAN_<PLAN>_MONTHLY / _ANNUAL (e.g.
+  // PAYSTACK_PLAN_OPERATOR_EXCHANGE_MONTHLY); the unsuffixed env name
+  // PAYSTACK_PLAN_<PLAN> remains supported for monthly only.
+  const baseEnv = plan.paystackPlanEnv || '';
+  const envCandidates = baseEnv
+    ? [`${baseEnv}_${interval.toUpperCase()}`, ...(interval === 'monthly' ? [baseEnv] : [])]
+    : [];
+  const envCode = envCandidates.map((name) => (process.env[name] || '').trim()).find(Boolean) || '';
+  const cacheKey = planCodeCacheKey(plan.id, interval, currency);
+  if (envCode) {
+    state.billing.paystackPlanCodes[cacheKey] = { code: envCode, currency, mode: 'live', createdAt: now };
+    return envCode;
+  }
+  const cached = state.billing.paystackPlanCodes[cacheKey];
+  if (cached?.mode === 'live') return cached.code;
+  const created = await paystackCreatePlan({
+    name: `MESHWORK ${plan.name} (${interval})`,
+    interval,
+    amountSubunit,
+    currency,
+  });
+  state.billing.paystackPlanCodes[cacheKey] = {
+    code: created.plan_code,
+    currency,
+    mode: 'live',
+    createdAt: now,
+  };
+  return created.plan_code;
+}
+
 async function initializeCheckout(
   state: MarketplaceState,
   tx: PaymentTransaction,
@@ -2420,36 +2471,13 @@ async function initializeCheckout(
     try {
       let planCode: string | undefined;
       if (plan) {
-        // Plan codes are interval-specific because Paystack overrides the
-        // transaction amount with the plan's amount. Env convention:
-        // PAYSTACK_PLAN_ENTERPRISE_GROWTH_MONTHLY / _ANNUAL
-        // (the unsuffixed env name remains supported for monthly only).
-        const baseEnv = plan.paystackPlanEnv || '';
-        const envCandidates = baseEnv
-          ? [`${baseEnv}_${interval.toUpperCase()}`, ...(interval === 'monthly' ? [baseEnv] : [])]
-          : [];
-        const envCode = envCandidates.map((name) => (process.env[name] || '').trim()).find(Boolean) || '';
-        const cacheKey = planCodeCacheKey(plan.id, interval, tx.currency);
-        if (envCode) {
-          planCode = envCode;
-          state.billing.paystackPlanCodes[cacheKey] = { code: envCode, currency: tx.currency, mode: 'live', createdAt: now };
-        } else if (state.billing.paystackPlanCodes[cacheKey]?.mode === 'live') {
-          planCode = state.billing.paystackPlanCodes[cacheKey].code;
-        } else {
-          const created = await paystackCreatePlan({
-            name: `MESHWORK ${plan.name} (${interval})`,
-            interval,
-            amountSubunit: tx.paystackAmountSubunit,
-            currency: tx.currency,
-          });
-          planCode = created.plan_code;
-          state.billing.paystackPlanCodes[cacheKey] = {
-            code: created.plan_code,
-            currency: tx.currency,
-            mode: 'live',
-            createdAt: now,
-          };
-        }
+        planCode = await getPaystackPlanCode(state, {
+          plan,
+          interval,
+          currency: tx.currency,
+          amountSubunit: tx.paystackAmountSubunit,
+          now,
+        });
       }
 
       const callbackUrl = `${getAppUrl()}/billing/checkout?reference=${encodeURIComponent(tx.reference)}`;

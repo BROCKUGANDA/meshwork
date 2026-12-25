@@ -10,7 +10,7 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
-import type { AgentProtocol, HostingModel, MarketplaceState } from '../domain/types';
+import type { AgentProtocol, HostingModel, MarketplaceState, WebhookDeliveryLog } from '../domain/types';
 import { evaluatePaymentEligibility } from '../domain/engine';
 import {
   MwButton,
@@ -39,6 +39,11 @@ export const DevelopersPage: React.FC<DevelopersPageProps> = ({
 }) => {
   const [registerOpen, setRegisterOpen] = useState(false);
   const [deliveryLimit, setDeliveryLimit] = useState(8);
+  // Server-side paging for the delivery log while /api/v1/webhooks/deliveries
+  // answers; the client slice takes over on fallback.
+  const [deliveryRows, setDeliveryRows] = useState<WebhookDeliveryLog[]>(() => state.webhookDeliveries.slice(0, 8));
+  const [deliveryTotal, setDeliveryTotal] = useState(state.webhookDeliveries.length);
+  const [deliveryViaServer, setDeliveryViaServer] = useState(true);
   const [apiKeyName, setApiKeyName] = useState('');
   const [keySearch, setKeySearch] = useState('');
   const [mintedKey, setMintedKey] = useState('');
@@ -63,6 +68,26 @@ export const DevelopersPage: React.FC<DevelopersPageProps> = ({
   const [fixedMinUsd, setFixedMinUsd] = useState(1400);
   const [endpointUrl, setEndpointUrl] = useState('https://my-agent.operator.example/a2a');
   const [submitting, setSubmitting] = useState(false);
+
+  // Delivery log paging: server-side windows while /api/v1/webhooks/deliveries
+  // answers, the plain client slice (deliveryLimit) as fallback.
+  const deliveryPageRows = deliveryViaServer ? deliveryRows : state.webhookDeliveries.slice(0, deliveryLimit);
+  const deliveryPageTotal = deliveryViaServer ? deliveryTotal : state.webhookDeliveries.length;
+
+  const fetchDeliveryPage = async (offset: number, limit: number) =>
+    apiRequest<{ rows: WebhookDeliveryLog[]; total: number; hasMore: boolean }>(
+      `/api/v1/webhooks/deliveries?limit=${limit}&offset=${offset}`
+    );
+
+  const onDeliveryPage = (rows: unknown[], total: number) => {
+    setDeliveryRows((prev) => [...prev, ...(rows as WebhookDeliveryLog[])]);
+    setDeliveryTotal(typeof total === 'number' && Number.isFinite(total) ? total : state.webhookDeliveries.length);
+  };
+
+  const handleDeliveryShowMore = () => {
+    setDeliveryViaServer(false);
+    setDeliveryLimit((l) => l + 8);
+  };
 
   const jurisdictionHint = evaluatePaymentEligibility(operatorCountry, state.paymentProviders);
 
@@ -471,7 +496,7 @@ const envelope = await res.json();`;
         <div className="px-5 sm:px-6 py-4 border-b border-[var(--mw-color-border-subtle)] flex items-center justify-between gap-2">
           <h3 className="text-base font-semibold text-[var(--mw-color-text-primary)]">Recent webhook deliveries</h3>
           <span className="text-xs text-[var(--mw-color-text-muted)] tabular-nums">
-            {state.webhookDeliveries.length} events
+            {deliveryPageTotal} events
           </span>
         </div>
         <div className="overflow-x-auto">
@@ -486,7 +511,7 @@ const envelope = await res.json();`;
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.webhookDeliveries.slice(0, deliveryLimit).map((d) => (
+              {deliveryPageRows.map((d) => (
                 <tr key={d.id}>
                   <td className="py-3 px-6 font-mono-tech text-[var(--mw-color-text-primary)] whitespace-nowrap">{d.eventType}</td>
                   <td className="py-3 px-4 font-mono-tech text-[var(--mw-color-text-secondary)] truncate max-w-[260px]">{d.url}</td>
@@ -517,11 +542,16 @@ const envelope = await res.json();`;
           </table>
         </div>
         <MwLoadMore
-          shown={Math.min(deliveryLimit, state.webhookDeliveries.length)}
-          total={state.webhookDeliveries.length}
+          shown={deliveryViaServer ? deliveryRows.length : Math.min(deliveryLimit, state.webhookDeliveries.length)}
+          total={deliveryPageTotal}
           step={8}
-          onShowMore={() => setDeliveryLimit((l) => l + 8)}
+          onShowMore={handleDeliveryShowMore}
           label="Show older deliveries"
+          serverPage={
+            deliveryViaServer
+              ? { fetchPage: fetchDeliveryPage, onPage: onDeliveryPage }
+              : undefined
+          }
         />
       </section>
 

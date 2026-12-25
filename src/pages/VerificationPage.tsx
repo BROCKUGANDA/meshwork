@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Play, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
-import type { MarketplaceState } from '../domain/types';
+import type { EvalRun, MarketplaceState } from '../domain/types';
 import { computeTrustScore } from '../domain/engine';
 import { MwButton, MwModal, MwSectionHeader, MwStatusText, formatShortDate, formatUsd } from '../components/mw/MwPrimitives';
 import { apiRequest } from '../lib/api';
@@ -22,6 +22,11 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
 }) => {
   const [evalRunLimit, setEvalRunLimit] = useState(6);
   const [jobLimit, setJobLimit] = useState(10);
+  // Server-side paging for recent eval runs while /api/v1/verification/evalruns
+  // answers; the client slice takes over on fallback.
+  const [evalRunRows, setEvalRunRows] = useState<EvalRun[]>(() => state.evalRuns.slice(0, 6));
+  const [evalRunTotal, setEvalRunTotal] = useState(state.evalRuns.length);
+  const [evalRunViaServer, setEvalRunViaServer] = useState(true);
   const [disputeOpen, setDisputeOpen] = useState(false);
   const [contractId, setContractId] = useState(state.contracts[0]?.id || '');
   const [reason, setReason] = useState('');
@@ -42,6 +47,25 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
   const [evaluatorSpecialties, setEvaluatorSpecialties] = useState('Security testing, Threat modelling');
   const [registeringEvaluator, setRegisteringEvaluator] = useState(false);
   const [newEvaluatorSecret, setNewEvaluatorSecret] = useState<{ id: string; name: string; secret: string } | null>(null);
+
+  // Eval run paging: server-side windows while /api/v1/verification/evalruns
+  // answers, the plain client slice (evalRunLimit) as fallback.
+  const evalRunPageRows = evalRunViaServer ? evalRunRows : state.evalRuns.slice(0, evalRunLimit);
+
+  const fetchEvalRunPage = async (offset: number, limit: number) =>
+    apiRequest<{ rows: EvalRun[]; total: number; hasMore: boolean }>(
+      `/api/v1/verification/evalruns?limit=${limit}&offset=${offset}`
+    );
+
+  const onEvalRunPage = (rows: unknown[], total: number) => {
+    setEvalRunRows((prev) => [...prev, ...(rows as EvalRun[])]);
+    setEvalRunTotal(typeof total === 'number' && Number.isFinite(total) ? total : state.evalRuns.length);
+  };
+
+  const handleEvalRunShowMore = () => {
+    setEvalRunViaServer(false);
+    setEvalRunLimit((l) => l + 6);
+  };
 
   const allEvidence = state.workspaces.flatMap((w) =>
     w.evidence.map((e) => ({ ...e, workspaceTitle: w.title }))
@@ -272,7 +296,7 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--mw-color-border-subtle)]">
-              {state.evalRuns.slice(0, evalRunLimit).map((r) => (
+              {evalRunPageRows.map((r) => (
                 <tr key={r.id}>
                   <td className="py-2.5 pr-4 font-medium text-[var(--mw-color-text-primary)]">{r.agentName} · {r.skill}</td>
                   <td className="py-2.5 px-3 text-[var(--mw-color-text-secondary)]">{r.suiteName}</td>
@@ -285,11 +309,16 @@ export const VerificationPage: React.FC<VerificationPageProps> = ({
           </table>
         </div>
         <MwLoadMore
-          shown={Math.min(evalRunLimit, state.evalRuns.length)}
-          total={state.evalRuns.length}
+          shown={evalRunViaServer ? evalRunRows.length : Math.min(evalRunLimit, state.evalRuns.length)}
+          total={evalRunViaServer ? evalRunTotal : state.evalRuns.length}
           step={6}
-          onShowMore={() => setEvalRunLimit((l) => l + 6)}
+          onShowMore={handleEvalRunShowMore}
           label="Show older eval runs"
+          serverPage={
+            evalRunViaServer
+              ? { fetchPage: fetchEvalRunPage, onPage: onEvalRunPage }
+              : undefined
+          }
         />
       </section>
 

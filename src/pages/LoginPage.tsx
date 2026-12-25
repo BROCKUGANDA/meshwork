@@ -3,12 +3,12 @@ import {
   ArrowRight,
   Building2,
   KeyRound,
-  Loader2,
   Lock,
   Mail,
   ShieldCheck,
   UserPlus,
 } from 'lucide-react';
+import { MwLoadingSpinner } from '../components/mw/MwLoadingBoundary';
 import { MwBrandGlyph, MwSpecializationMark } from '../components/mw/MwMarks';
 import { apiRequest } from '../lib/api';
 import { friendlyError, friendlyText } from '../lib/friendlyError';
@@ -260,7 +260,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                     disabled={busy !== null}
                     className="mw-press w-full h-[42px] rounded-[9px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
                   >
-                    {busy === 'login' ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
+                    {busy === 'login' ? <MwLoadingSpinner size={16} /> : <KeyRound className="w-4 h-4" />}
                     {busy === 'login' ? 'Signing in…' : 'Sign in'}
                   </button>
                 </form>
@@ -336,7 +336,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ redirectTo, onAuthenticate
                     disabled={busy !== null}
                     className="mw-press w-full h-[42px] rounded-[9px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
                   >
-                    {busy === 'register' ? <Loader2 className="w-4 h-4 animate-spin" /> : <UserPlus className="w-4 h-4" />}
+                    {busy === 'register' ? <MwLoadingSpinner size={16} /> : <UserPlus className="w-4 h-4" />}
                     {busy === 'register' ? 'Creating workspace…' : 'Create organization workspace'}
                   </button>
                 </form>

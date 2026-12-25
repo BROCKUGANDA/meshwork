@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { ArrowRight, Loader2, Mail } from 'lucide-react';
+import { ArrowRight, Mail } from 'lucide-react';
+import { MwLoadingSpinner } from '../components/mw/MwLoadingBoundary';
 import { MwBrandGlyph } from '../components/mw/MwMarks';
 import { apiRequest } from '../lib/api';
 import { friendlyError } from '../lib/friendlyError';
@@ -91,7 +92,7 @@ export const ForgotPasswordPage: React.FC = () => {
                 disabled={busy}
                 className="mw-press w-full h-[42px] rounded-[9px] bg-[var(--mw-color-accent-primary)] text-[var(--mw-color-accent-ink)] text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
               >
-                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4" />}
+                {busy ? <MwLoadingSpinner size={16} /> : <Mail className="w-4 h-4" />}
                 {busy ? 'Sending…' : 'Send reset link'}
               </button>
             </form>

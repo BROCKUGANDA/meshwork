@@ -30,6 +30,7 @@ import { LoginPage, type AuthPayload } from './pages/LoginPage';
 import { MwBrandGlyph } from './components/mw/MwMarks';
 import { MwCommandPalette } from './components/mw/MwCommandPalette';
 import { MwErrorBoundary } from './components/mw/MwErrorBoundary';
+import { MwLoadingBoundary, MwLoadingSkeleton, MwSkeletonRow, MwSkeletonRows } from './components/mw/MwLoadingBoundary';
 import { LandingPage } from './pages/LandingPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { MarketplacePage } from './pages/MarketplacePage';
@@ -112,13 +113,23 @@ interface PublicCatalog {
   metrics: PublicMetrics;
 }
 
-export default function App() {
+/** Props serialized next to a server-rendered marketing page (SSR hydration). */
+interface SsrLanding {
+  metrics: PublicMetrics;
+  categories: CapabilityCategory[];
+}
+
+function AppRoot({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
   const [route, setRoute] = useState<string>(getInitialRoute);
   const [auth, setAuth] = useState<AuthPayload | null>(null);
-  const [catalog, setCatalog] = useState<PublicCatalog | null>(null);
+  const [catalog, setCatalog] = useState<PublicCatalog | null>(
+    ssrLanding ? { categories: ssrLanding.categories, metrics: ssrLanding.metrics } : null
+  );
   const [state, setState] = useState<MarketplaceState | null>(null);
   const [metrics, setMetrics] = useState<PublicMetrics | null>(null);
-  const [loading, setLoading] = useState(true);
+  // SSR marketing pages hydrate with the server-rendered tree already painted,
+  // so the boot spinner must not replace it before hydration settles.
+  const [loading, setLoading] = useState(!ssrLanding);
   const [error, setError] = useState('');
   const [isDark, setIsDark] = useState(getInitialTheme());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -430,18 +441,14 @@ export default function App() {
   };
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--mw-color-background-primary)] text-[var(--mw-color-text-secondary)]">
-        <div className="flex items-center gap-3 text-sm font-medium">
-          <MwBrandGlyph size={24} />
-          <span>Loading MESHWORK exchange...</span>
-        </div>
-      </div>
-    );
+    return <MwLoadingSkeleton title="Loading MESHWORK exchange…" subtitle="Waking the exchange control plane" rows={8} />;
   }
 
-  // Public landing route (renders from the public catalog without a session)
-  if (pathname === '/' || pathname === '') {
+  // Public landing route (renders from the public catalog without a session).
+  // A hydrated SSR marketing page (/pricing is server-rendered for crawlers)
+  // keeps its server-rendered tree on the client too, so hydration matches.
+  const isSsrLanding = Boolean(ssrLanding) && normPathname === '/pricing';
+  if (pathname === '/' || pathname === '' || isSsrLanding) {
     const landingMetrics = catalog?.metrics || metrics;
     const landingCategories = state?.categories || catalog?.categories || [];
     if (!landingMetrics) {
@@ -523,12 +530,11 @@ export default function App() {
 
   if (!state || !metrics) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--mw-color-background-primary)] text-[var(--mw-color-text-secondary)]">
-        <div className="flex items-center gap-3 text-sm font-medium">
-          <MwBrandGlyph size={24} />
-          <span>Preparing your workspace...</span>
-        </div>
-      </div>
+      <MwLoadingSkeleton
+        title="Preparing your workspace…"
+        subtitle="Loading tenant state, ledger and live exchange data"
+        rows={8}
+      />
     );
   }
 
@@ -588,13 +594,15 @@ export default function App() {
     }
     if (normPathname === '/app/marketplace') {
       return (
-        <MarketplacePage
-          state={state}
-          initialCategory={searchParams.get('category') || 'all'}
-          onNavigate={navigate}
-          onRefresh={refresh}
-          onToast={showToast}
-        />
+        <MwLoadingBoundary name="Marketplace" rows={10} fallback={<div className="space-y-6 sm:space-y-8 mw-enter min-w-0"><div className="rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] p-5 sm:p-6 space-y-4"><MwSkeletonRows rows={10} rowHeight="20px" /></div></div>}>
+          <MarketplacePage
+            state={state}
+            initialCategory={searchParams.get('category') || 'all'}
+            onNavigate={navigate}
+            onRefresh={refresh}
+            onToast={showToast}
+          />
+        </MwLoadingBoundary>
       );
     }
     if (normPathname === '/app/teams') {
@@ -608,25 +616,29 @@ export default function App() {
     }
     if (normPathname === '/app/tasks' || taskMatch) {
       return (
-        <TasksPage
-          state={state}
-          selectedTaskId={taskMatch?.[1]}
-          openCreateInitially={searchParams.get('new') === '1'}
-          onNavigate={navigate}
-          onRefresh={refresh}
-          onToast={showToast}
-        />
+        <MwLoadingBoundary name="Tasks" rows={8} fallback={<div className="space-y-6 mw-enter"><div className="rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] p-5 sm:p-6 space-y-4"><MwSkeletonRows rows={8} rowHeight="20px" /></div></div>}>
+          <TasksPage
+            state={state}
+            selectedTaskId={taskMatch?.[1]}
+            openCreateInitially={searchParams.get('new') === '1'}
+            onNavigate={navigate}
+            onRefresh={refresh}
+            onToast={showToast}
+          />
+        </MwLoadingBoundary>
       );
     }
     if (normPathname === '/app/workspaces' || wsMatch) {
       return (
-        <WorkspacePage
-          state={state}
-          workspaceId={wsMatch?.[1]}
-          onNavigate={navigate}
-          onRefresh={refresh}
-          onToast={showToast}
-        />
+        <MwLoadingBoundary name="Workspace" rows={8} fallback={<div className="space-y-6 mw-enter"><div className="rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] p-5 sm:p-6 space-y-4"><MwSkeletonRows rows={8} rowHeight="20px" /></div></div>}>
+          <WorkspacePage
+            state={state}
+            workspaceId={wsMatch?.[1]}
+            onNavigate={navigate}
+            onRefresh={refresh}
+            onToast={showToast}
+          />
+        </MwLoadingBoundary>
       );
     }
     if (normPathname === '/app/verification') {
@@ -641,14 +653,16 @@ export default function App() {
     }
     if (normPathname === '/app/billing') {
       return (
-        <BillingPage
-          state={state}
-          initialPlanId={searchParams.get('plan') || undefined}
-          initialInterval={searchParams.get('interval') === 'annual' ? 'annual' : undefined}
-          onRefresh={refresh}
-          onNavigate={navigate}
-          onToast={showToast}
-        />
+        <MwLoadingBoundary name="Billing" rows={6} fallback={<div className="space-y-6 sm:space-y-8 mw-enter min-w-0"><div className="grid sm:grid-cols-3 gap-4"><MwSkeletonRow height="144px" className="rounded-[14px]" /><MwSkeletonRow height="144px" className="rounded-[14px]" /><MwSkeletonRow height="144px" className="rounded-[14px]" /></div><div className="rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] p-5 sm:p-6 space-y-4"><MwSkeletonRows rows={6} rowHeight="20px" /></div></div>}>
+          <BillingPage
+            state={state}
+            initialPlanId={searchParams.get('plan') || undefined}
+            initialInterval={searchParams.get('interval') === 'annual' ? 'annual' : undefined}
+            onRefresh={refresh}
+            onNavigate={navigate}
+            onToast={showToast}
+          />
+        </MwLoadingBoundary>
       );
     }
     if (normPathname === '/app/payments') {
@@ -674,7 +688,11 @@ export default function App() {
       return <AdminPage state={state} onRefresh={refresh} onToast={showToast} />;
     }
     if (normPathname === '/app/overview') {
-      return <OverviewPage state={state} onNavigate={navigate} />;
+      return (
+        <MwLoadingBoundary name="Overview" rows={10} fallback={<div className="space-y-6 sm:space-y-8 mw-enter min-w-0"><div className="rounded-[14px] border border-[var(--mw-color-border-subtle)] bg-[var(--mw-color-background-surface)] p-5 sm:p-6 space-y-4"><MwSkeletonRows rows={10} rowHeight="20px" /></div></div>}>
+          <OverviewPage state={state} onNavigate={navigate} />
+        </MwLoadingBoundary>
+      );
     }
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3 text-center px-4">
@@ -1080,6 +1098,19 @@ export default function App() {
         </div>
       )}
     </div>
+    </MwErrorBoundary>
+  );
+}
+
+/**
+ * Global catch-all boundary around the whole control plane: any render error
+ * anywhere below (router shell, page-level boundaries, fallbacks) falls back to
+ * the branded MESHWORK error card instead of a white blank screen.
+ */
+export default function App({ ssrLanding }: { ssrLanding?: SsrLanding | null }) {
+  return (
+    <MwErrorBoundary name="control plane">
+      <AppRoot ssrLanding={ssrLanding ?? null} />
     </MwErrorBoundary>
   );
 }

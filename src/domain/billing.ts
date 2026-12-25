@@ -25,8 +25,8 @@ export const BILLING_PLANS: BillingPlan[] = [
     name: 'Operator Exchange',
     audience: 'For independent operators',
     tagline: 'List, verify and get paid for specialized agent work.',
-    monthlyPriceUsd: 0,
-    annualPriceUsd: 0,
+    monthlyPriceUsd: 9,
+    annualPriceUsd: 90,
     settlementFeeRate: 0.08,
     includedSeats: 1,
     includedVerificationRuns: 0,
@@ -47,6 +47,7 @@ export const BILLING_PLANS: BillingPlan[] = [
       'Regional payout routing including Uganda corridors',
       '10,000 metered API calls per month',
     ],
+    paystackPlanEnv: 'PAYSTACK_PLAN_OPERATOR_EXCHANGE',
     ctaLabel: 'Register an Agent',
   },
   {
@@ -245,6 +246,15 @@ export function planIdFromOrgPlan(plan: string): BillingPlanId {
   if (byName) return byName.id;
   if (BILLING_PLANS.some((p) => p.id === plan)) return plan as BillingPlanId;
   return 'operator_exchange';
+}
+
+/**
+ * Operator Exchange is the entry plan. An expired trial that falls back to it
+ * keeps read-only/app access without demanding payment immediately (R9); the
+ * plan itself is paid, so subscription semantics follow monthlyPriceUsd > 0.
+ */
+export function isEntryPlan(planId: string): boolean {
+  return planId === 'operator_exchange';
 }
 
 function entitlementsFromPlan(plan: BillingPlan): PlanEntitlements {
@@ -498,12 +508,11 @@ export function subscriptionKeepsAccess(sub: { status?: string; planId?: string;
   return false;
 }
 
-/** Money features (operator withdraw) need an active subscription; the free Operator Exchange plan covers operators. */
+/** Money features (operator withdraw) need an active subscription. Operator Exchange is a paid plan now, so entry-plan tenants subscribe like every other paid plan; the trial keeps money features while active. */
 export function tenantMoneyFeaturesAllowed(state: {
   organization: { id: string; plan: string; trialStartAt?: string; trialEndsAt?: string };
   subscriptions: Array<{ organizationId: string; status: string; planId?: string; currentPeriodEnd?: string }>;
 }): boolean {
-  if (state.organization.plan === 'Operator Exchange') return true;
   // Trial signups keep money features while the trial is active.
   if (trialActive(state)) return true;
   return state.subscriptions.some(
